@@ -1,0 +1,122 @@
+package models
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// StreamField represents the schema definition of an individual field in a stream.
+type StreamField struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"` // e.g. "string", "int", "float", "bool", "timestamp"
+	Required bool   `json:"required,omitempty"`
+}
+
+// Stream represents an incoming or ingested event stream definition.
+type Stream struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Fields      []StreamField     `json:"fields,omitempty"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Status      string            `json:"status"` // e.g. "active", "paused"
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// CreateStreamRequest represents the request body to create a new stream.
+type CreateStreamRequest struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Fields      []StreamField     `json:"fields,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// Event represents an individual record ingested into a stream.
+type Event struct {
+	ID         string          `json:"id"`
+	StreamID   string          `json:"stream_id"`
+	Payload    json.RawMessage `json:"payload"`
+	IngestedAt time.Time       `json:"ingested_at"`
+}
+
+// IngestEventRequest represents the request body to ingest an event.
+type IngestEventRequest struct {
+	Payload json.RawMessage `json:"payload"`
+}
+
+// IngestEventResponse represents the response after successful event ingestion.
+type IngestEventResponse struct {
+	EventID    string    `json:"event_id"`
+	StreamID   string    `json:"stream_id"`
+	IngestedAt time.Time `json:"ingested_at"`
+	Status     string    `json:"status"`
+}
+
+// AggregateDefinition defines an aggregation calculation for a materialized view.
+type AggregateDefinition struct {
+	Function string `json:"function"`        // "count", "sum", "avg", "min", "max"
+	Field    string `json:"field,omitempty"` // field name in event payload to aggregate (optional for count)
+	As       string `json:"as"`              // output column name in the materialized view table
+}
+
+// View represents a materialized view definition and its runtime status.
+type View struct {
+	ID              string                `json:"id"`
+	Name            string                `json:"name"`
+	Description     string                `json:"description,omitempty"`
+	StreamID        string                `json:"stream_id"`
+	GroupBy         string                `json:"group_by,omitempty"` // field to group by; if empty, global aggregation
+	Aggregates      []AggregateDefinition `json:"aggregates"`
+	CreatedAt       time.Time             `json:"created_at"`
+	UpdatedAt       time.Time             `json:"updated_at"`
+	Status          string                `json:"status"` // e.g. "active", "building", "paused"
+	EventsProcessed int64                 `json:"events_processed"`
+}
+
+// CreateViewRequest represents the request body to create a new materialized view.
+type CreateViewRequest struct {
+	Name        string                `json:"name"`
+	Description string                `json:"description,omitempty"`
+	StreamID    string                `json:"stream_id"`
+	GroupBy     string                `json:"group_by,omitempty"`
+	Aggregates  []AggregateDefinition `json:"aggregates"`
+}
+
+// ViewDataResponse represents the live materialized view table data.
+type ViewDataResponse struct {
+	ViewID    string           `json:"view_id"`
+	ViewName  string           `json:"view_name"`
+	UpdatedAt time.Time        `json:"updated_at"`
+	TotalRows int              `json:"total_rows"`
+	Rows      []map[string]any `json:"rows"`
+}
+
+// EngineStatus represents the operational status of the stream engine.
+type EngineStatus struct {
+	Status        string    `json:"status"`
+	Engine        string    `json:"engine"`
+	Version       string    `json:"version"`
+	UptimeSeconds float64   `json:"uptime_seconds"`
+	Timestamp     time.Time `json:"timestamp"`
+	ActiveStreams int       `json:"active_streams"`
+	ActiveViews   int       `json:"active_views"`
+}
+
+// AccumulatorSnapshot captures the state of an accumulator for persistence and recovery.
+type AccumulatorSnapshot struct {
+	Count  int64   `json:"count"`
+	Sum    float64 `json:"sum"`
+	Min    float64 `json:"min"`
+	Max    float64 `json:"max"`
+	HasVal bool    `json:"has_val"`
+}
+
+// PersistedRowState holds the aggregate accumulators for a specific group key.
+type PersistedRowState struct {
+	GroupKey     string                         `json:"group_key"`
+	GroupVal     any                            `json:"group_val"`
+	Accumulators map[string]AccumulatorSnapshot `json:"accumulators"`
+}

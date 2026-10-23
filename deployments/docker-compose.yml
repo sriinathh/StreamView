@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: streamview-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-streamview_dev}"
+      POSTGRES_USER: "${POSTGRES_USER:-streamview_user}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      # Bind exclusively to 127.0.0.1 for secure local developer host access
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - streamview-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: streamview-redis
+    restart: unless-stopped
+    ports:
+      # Bind exclusively to 127.0.0.1 for secure local developer host access
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    networks:
+      - streamview-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  postgres_data:
+    name: streamview_postgres_data
+
+networks:
+  streamview-network:
+    name: streamview_network
+    driver: bridge
