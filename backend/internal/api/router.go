@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/sriinathh/streamview/internal/metrics"
 )
 
 // responseWriterInterceptor intercepts StatusCode to log responses accurately.
@@ -70,6 +72,9 @@ func NewRouter(handler *APIHandler, logger *slog.Logger) http.Handler {
 
 	// Status route
 	mux.HandleFunc("GET /api/v1/status", handler.GetStatus)
+
+	// Prometheus Metrics endpoint
+	mux.Handle("GET /metrics", metrics.Get().HTTPHandler())
 
 	// Streams endpoints
 	mux.HandleFunc("GET /api/v1/streams", handler.GetStreams)

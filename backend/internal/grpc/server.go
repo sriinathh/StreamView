@@ -16,6 +16,7 @@ import (
 	"github.com/sriinathh/streamview/internal/services"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -228,7 +229,16 @@ func (s *Server) DeleteStream(ctx context.Context, req *pb.DeleteStreamRequest) 
 
 // IngestEvent handles single-event unary ingestion.
 func (s *Server) IngestEvent(ctx context.Context, req *pb.IngestEventRequest) (*pb.IngestEventResponse, error) {
-	event, err := s.streamService.IngestEvent(ctx, req.StreamId, req.PayloadJson)
+	var idempotencyKey string
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("idempotency-key"); len(vals) > 0 {
+			idempotencyKey = vals[0]
+		} else if vals := md.Get("x-idempotency-key"); len(vals) > 0 {
+			idempotencyKey = vals[0]
+		}
+	}
+
+	event, err := s.streamService.IngestEventWithKey(ctx, req.StreamId, req.PayloadJson, idempotencyKey)
 	if err != nil {
 		if errors.Is(err, repository.ErrStreamNotFound) {
 			return nil, status.Errorf(codes.NotFound, "stream '%s' not found", req.StreamId)

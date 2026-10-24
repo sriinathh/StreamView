@@ -12,6 +12,7 @@ import (
 
 	"github.com/sriinathh/streamview/internal/engine"
 	"github.com/sriinathh/streamview/internal/ingest"
+	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/models"
 	"github.com/sriinathh/streamview/internal/repository"
 	"github.com/sriinathh/streamview/internal/services"
@@ -248,7 +249,12 @@ func (h *APIHandler) IngestEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	event, err := h.streamService.IngestEvent(r.Context(), streamID, bodyBytes)
+	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	}
+
+	event, err := h.streamService.IngestEventWithKey(r.Context(), streamID, bodyBytes, idempotencyKey)
 	if err != nil {
 		if errors.Is(err, repository.ErrStreamNotFound) {
 			writeError(w, http.StatusNotFound, "stream not found", "")
@@ -445,12 +451,18 @@ func (h *APIHandler) ExecuteQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	res, err := h.sqlCompiler.CompileAndExecute(r.Context(), req.SQL)
+	duration := time.Since(start)
+	metrics.Get().SQLQueryDuration.Observe(duration.Seconds())
+
 	if err != nil {
+		metrics.Get().SQLQueriesTotal.WithLabelValues("QUERY", "error").Inc()
 		writeError(w, http.StatusBadRequest, "query execution error", err.Error())
 		return
 	}
 
+	metrics.Get().SQLQueriesTotal.WithLabelValues("QUERY", "success").Inc()
 	writeJSON(w, http.StatusOK, res)
 }
 

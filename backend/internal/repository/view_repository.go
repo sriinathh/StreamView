@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/models"
 )
 
@@ -33,6 +35,9 @@ type ViewRepository interface {
 	UpdateEventsProcessed(ctx context.Context, viewID string, count int64) error
 	SaveAggregateStates(ctx context.Context, viewID string, states []PersistedRowState) error
 	GetAggregateStates(ctx context.Context, viewID string) ([]PersistedRowState, error)
+	ApplyTransactionalEventDedupeAndUpdate(ctx context.Context, dedupe models.ProcessedEvent, updates []models.ViewAggregateUpdate) (alreadyProcessed bool, err error)
+	RecordProcessedEvent(ctx context.Context, dedupe models.ProcessedEvent) error
+	IsEventProcessed(ctx context.Context, streamID, eventID string) (bool, error)
 }
 
 // PostgresViewRepository implements ViewRepository backed by PostgreSQL.
@@ -319,3 +324,126 @@ func (r *PostgresViewRepository) GetAggregateStates(ctx context.Context, viewID 
 
 	return states, nil
 }
+
+// ApplyTransactionalEventDedupeAndUpdate atomically checks deduplication in processed_events,
+// inserts the dedupe record, and applies all aggregate updates within a single PostgreSQL transaction.
+// If the event was already processed (unique constraint conflict), it rolls back and returns alreadyProcessed = true.
+func (r *PostgresViewRepository) ApplyTransactionalEventDedupeAndUpdate(ctx context.Context, dedupe models.ProcessedEvent, updates []models.ViewAggregateUpdate) (bool, error) {
+	start := time.Now()
+	recordMetrics := func(status string) {
+		metrics.Get().DBTransactionDuration.Observe(time.Since(start).Seconds())
+		metrics.Get().DBTransactionsTotal.WithLabelValues(status).Inc()
+	}
+
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		recordMetrics("error")
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// 1. Transactional deduplication insert with ON CONFLICT DO NOTHING
+	dedupeQuery := `
+		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (stream_id, event_id) DO NOTHING
+	`
+	res, err := tx.ExecContext(ctx, dedupeQuery, dedupe.StreamID, dedupe.EventID, dedupe.Partition, dedupe.Offset, dedupe.Status)
+	if err != nil {
+		recordMetrics("error")
+		return false, fmt.Errorf("failed to insert deduplication record: %w", err)
+	}
+
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		recordMetrics("error")
+		return false, fmt.Errorf("failed to check deduplication rows affected: %w", err)
+	}
+
+	if rowsAffected == 0 {
+		// Event was already processed!
+		recordMetrics("success")
+		return true, nil
+	}
+
+	// 2. Apply all aggregate states updates inside the same transaction
+	if len(updates) > 0 {
+		upsertStateQuery := `
+			INSERT INTO view_aggregate_states (view_id, group_key, group_val, accumulators, updated_at)
+			VALUES ($1, $2, $3, $4, NOW())
+			ON CONFLICT (view_id, group_key)
+			DO UPDATE SET
+				group_val = EXCLUDED.group_val,
+				accumulators = EXCLUDED.accumulators,
+				updated_at = NOW()
+		`
+		stateStmt, err := tx.PrepareContext(ctx, upsertStateQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare upsert aggregate state statement: %w", err)
+		}
+		defer stateStmt.Close()
+
+		updateViewQuery := `UPDATE views SET events_processed = $1, updated_at = NOW() WHERE id = $2`
+		viewStmt, err := tx.PrepareContext(ctx, updateViewQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare update view statement: %w", err)
+		}
+		defer viewStmt.Close()
+
+		for _, update := range updates {
+			for _, s := range update.States {
+				groupValJSON, err := json.Marshal(s.GroupVal)
+				if err != nil {
+					groupValJSON = []byte("null")
+				}
+				accumulatorsJSON, err := json.Marshal(s.Accumulators)
+				if err != nil {
+					recordMetrics("error")
+					return false, fmt.Errorf("failed to marshal accumulators for view %s group %s: %w", update.ViewID, s.GroupKey, err)
+				}
+
+				if _, err := stateStmt.ExecContext(ctx, update.ViewID, s.GroupKey, groupValJSON, accumulatorsJSON); err != nil {
+					recordMetrics("error")
+					return false, fmt.Errorf("failed to upsert aggregate state: %w", err)
+				}
+			}
+
+			if _, err := viewStmt.ExecContext(ctx, update.EventsProcessed, update.ViewID); err != nil {
+				recordMetrics("error")
+				return false, fmt.Errorf("failed to update events_processed for view %s: %w", update.ViewID, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		recordMetrics("error")
+		return false, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	recordMetrics("success")
+	return false, nil
+}
+
+// RecordProcessedEvent inserts a record into processed_events (e.g. for poison messages or standalone deduplication).
+func (r *PostgresViewRepository) RecordProcessedEvent(ctx context.Context, dedupe models.ProcessedEvent) error {
+	query := `
+		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (stream_id, event_id) DO UPDATE SET
+			status = EXCLUDED.status,
+			processed_at = NOW()
+	`
+	_, err := r.db.ExecContext(ctx, query, dedupe.StreamID, dedupe.EventID, dedupe.Partition, dedupe.Offset, dedupe.Status)
+	return err
+}
+
+// IsEventProcessed checks if an event has already been recorded in processed_events.
+func (r *PostgresViewRepository) IsEventProcessed(ctx context.Context, streamID, eventID string) (bool, error) {
+	query := `SELECT EXISTS(SELECT 1 FROM processed_events WHERE stream_id = $1 AND event_id = $2)`
+	var exists bool
+	err := r.db.QueryRowContext(ctx, query, streamID, eventID).Scan(&exists)
+	return exists, err
+}
+

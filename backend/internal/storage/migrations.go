@@ -66,6 +66,24 @@ CREATE TABLE IF NOT EXISTS view_aggregate_states (
 CREATE INDEX IF NOT EXISTS idx_view_aggregate_states_view_id ON view_aggregate_states(view_id);
 `,
 	},
+	{
+		version: 2,
+		name:    "create_processed_events",
+		upSQL: `
+CREATE TABLE IF NOT EXISTS processed_events (
+    stream_id VARCHAR(64) NOT NULL,
+    event_id VARCHAR(64) NOT NULL,
+    partition INT NOT NULL DEFAULT 0,
+    offset_num BIGINT NOT NULL DEFAULT 0,
+    status VARCHAR(32) NOT NULL DEFAULT 'processed',
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (stream_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_processed_events_stream_offset ON processed_events(stream_id, partition, offset_num);
+CREATE INDEX IF NOT EXISTS idx_processed_events_status ON processed_events(status);
+`,
+	},
 }
 
 // RunMigrations executes pending schema migrations sequentially in a single transaction per migration.

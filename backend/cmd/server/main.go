@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/sriinathh/streamview/internal/api"
+	"github.com/sriinathh/streamview/internal/broker"
 	"github.com/sriinathh/streamview/internal/cache"
 	"github.com/sriinathh/streamview/internal/config"
 	"github.com/sriinathh/streamview/internal/engine"
 	"github.com/sriinathh/streamview/internal/grpc"
 	"github.com/sriinathh/streamview/internal/ingest"
 	"github.com/sriinathh/streamview/internal/logger"
+	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/repository"
 	"github.com/sriinathh/streamview/internal/services"
 	"github.com/sriinathh/streamview/internal/sqlparser"
@@ -95,8 +97,44 @@ func main() {
 		}
 	}
 
-	// 5. Initialize Services
+	// 5. Initialize Services and Redpanda Broker
+	var brokerProducer *broker.Producer
+	var consumerWorker *broker.ConsumerGroupWorker
+
+	if cfg.Broker.Enabled {
+		prod, err := broker.NewProducer(cfg.Broker.Brokers, cfg.Broker.Topic, cfg.Broker.WriteTimeout, log)
+		if err != nil {
+			log.Error("failed to initialize Redpanda broker producer", "error", err)
+			os.Exit(1)
+		}
+		brokerProducer = prod
+
+		worker, err := broker.NewConsumerGroupWorker(
+			cfg.Broker.Brokers,
+			cfg.Broker.Topic,
+			cfg.Broker.GroupID,
+			streamEngine,
+			viewRepo,
+			redisClient,
+			log,
+		)
+		if err != nil {
+			log.Error("failed to initialize Redpanda consumer group worker", "error", err)
+			os.Exit(1)
+		}
+		consumerWorker = worker
+		consumerWorker.Start(context.Background())
+		log.Info("Redpanda durable distributed ingestion and consumer worker active",
+			"brokers", cfg.Broker.Brokers,
+			"topic", cfg.Broker.Topic,
+			"group_id", cfg.Broker.GroupID,
+		)
+	}
+
 	streamSvc := services.NewStreamService(streamRepo, ingestSvc, streamEngine)
+	if brokerProducer != nil {
+		streamSvc.SetBrokerProducer(brokerProducer)
+	}
 	if viewRepo != nil {
 		streamSvc.SetViewRepo(viewRepo)
 	}
@@ -158,6 +196,43 @@ func main() {
 		}
 	}()
 
+	// 9. Periodic metrics updater (DB pool stats, active entities, health)
+	metricsCtx, metricsCancel := context.WithCancel(context.Background())
+	defer metricsCancel()
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-metricsCtx.Done():
+				return
+			case <-ticker.C:
+				sampleCtx, sampleCancel := context.WithTimeout(context.Background(), 1*time.Second)
+				if pgDB != nil {
+					metrics.Get().UpdateDBPoolStats(pgDB.DB.Stats())
+					metrics.Get().SetDBConnected(pgDB.Ping(sampleCtx) == nil)
+				}
+				if redisClient != nil {
+					metrics.Get().SetRedisConnected(redisClient.Ping(sampleCtx) == nil)
+				}
+				if cfg.Broker.Enabled {
+					metrics.Get().SetBrokerConnected(true)
+				}
+				if streamRepo != nil {
+					if c, err := streamRepo.Count(sampleCtx); err == nil {
+						metrics.Get().ActiveStreams.Set(float64(c))
+					}
+				}
+				if viewRepo != nil {
+					if c, err := viewRepo.Count(sampleCtx); err == nil {
+						metrics.Get().ActiveViews.Set(float64(c))
+					}
+				}
+				sampleCancel()
+			}
+		}
+	}()
+
 	// Graceful shutdown handling on SIGINT / SIGTERM
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
@@ -172,13 +247,29 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		// 1. Stop accepting new HTTP and gRPC traffic
+		log.Info("stopping HTTP server")
 		if err := srv.Shutdown(ctx); err != nil {
 			log.Error("could not gracefully stop HTTP server", "error", err)
 			_ = srv.Close()
 		}
 
+		log.Info("stopping gRPC server")
 		grpcServer.GracefulStop()
 
+		// 2. Flush and close broker producer
+		if brokerProducer != nil {
+			log.Info("closing Redpanda broker producer")
+			_ = brokerProducer.Close()
+		}
+
+		// 3. Stop consumer worker, allowing in-flight message to finish DB commit
+		if consumerWorker != nil {
+			log.Info("stopping Redpanda consumer group worker")
+			_ = consumerWorker.Stop()
+		}
+
+		// 4. Close database and Redis pools last
 		if pgDB != nil {
 			_ = pgDB.Close()
 		}

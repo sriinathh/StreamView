@@ -28,9 +28,10 @@ type rowState struct {
 
 // ViewState encapsulates in-memory state and incremental updates for a single materialized view.
 type ViewState struct {
-	mu   sync.RWMutex
-	view *models.View
-	rows map[string]*rowState // groupKeyStr -> rowState
+	mu        sync.RWMutex
+	processMu sync.Mutex
+	view      *models.View
+	rows      map[string]*rowState // groupKeyStr -> rowState
 }
 
 // NewViewState initializes an in-memory state accumulator for a materialized view.
@@ -117,6 +118,138 @@ func (vs *ViewState) ProcessEvent(event *models.Event) error {
 	vs.view.UpdatedAt = time.Now().UTC()
 	return nil
 }
+
+// PreviewProcessEvent calculates the updated aggregate row without mutating in-memory state.
+// It acquires processMu to serialize concurrent updates for this view and returns the updated
+// PersistedRowState, projected events_processed, a commitFunc (to apply on DB commit), and
+// a rollbackFunc (to release processMu on DB abort).
+func (vs *ViewState) PreviewProcessEvent(event *models.Event) (models.PersistedRowState, int64, func(), func(), error) {
+	vs.processMu.Lock()
+
+	var payload map[string]any
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		vs.processMu.Unlock()
+		return models.PersistedRowState{}, 0, nil, nil, err
+	}
+
+	vs.mu.RLock()
+	// Determine group key
+	groupKeyStr := "_global"
+	var groupVal any = nil
+	if vs.view.GroupBy != "" {
+		val, exists := payload[vs.view.GroupBy]
+		if !exists {
+			// Skip event if group-by field is missing
+			vs.mu.RUnlock()
+			return models.PersistedRowState{}, vs.view.EventsProcessed, func() { vs.processMu.Unlock() }, func() { vs.processMu.Unlock() }, nil
+		}
+		groupVal = val
+		groupKeyStr = fmt.Sprintf("%v", val)
+	}
+
+	// Copy current state or initialize new
+	rState, exists := vs.rows[groupKeyStr]
+	var newRowState *rowState
+	if !exists {
+		newRowState = &rowState{
+			groupVal:     groupVal,
+			accumulators: make(map[string]*accumulator),
+		}
+		for _, agg := range vs.view.Aggregates {
+			newRowState.accumulators[agg.As] = &accumulator{
+				min: math.MaxFloat64,
+				max: -math.MaxFloat64,
+			}
+		}
+	} else {
+		newRowState = &rowState{
+			groupVal:     rState.groupVal,
+			accumulators: make(map[string]*accumulator, len(rState.accumulators)),
+		}
+		for k, v := range rState.accumulators {
+			newRowState.accumulators[k] = &accumulator{
+				count:  v.count,
+				sum:    v.sum,
+				min:    v.min,
+				max:    v.max,
+				hasVal: v.hasVal,
+			}
+		}
+	}
+	vs.mu.RUnlock()
+
+	// Apply aggregation functions
+	for _, agg := range vs.view.Aggregates {
+		acc := newRowState.accumulators[agg.As]
+		if acc == nil {
+			acc = &accumulator{min: math.MaxFloat64, max: -math.MaxFloat64}
+			newRowState.accumulators[agg.As] = acc
+		}
+
+		switch agg.Function {
+		case "count":
+			acc.count++
+			acc.hasVal = true
+		case "sum", "avg", "min", "max":
+			if agg.Field == "" {
+				continue
+			}
+			numVal, ok := extractNumeric(payload[agg.Field])
+			if !ok {
+				continue
+			}
+			acc.count++
+			acc.sum += numVal
+			acc.hasVal = true
+			if numVal < acc.min {
+				acc.min = numVal
+			}
+			if numVal > acc.max {
+				acc.max = numVal
+			}
+		}
+	}
+
+	// Export row state for database transaction
+	accs := make(map[string]models.AccumulatorSnapshot, len(newRowState.accumulators))
+	for alias, acc := range newRowState.accumulators {
+		accs[alias] = models.AccumulatorSnapshot{
+			Count:  acc.count,
+			Sum:    acc.sum,
+			Min:    acc.min,
+			Max:    acc.max,
+			HasVal: acc.hasVal,
+		}
+	}
+	persisted := models.PersistedRowState{
+		GroupKey:     groupKeyStr,
+		GroupVal:     groupVal,
+		Accumulators: accs,
+	}
+
+	newEventsProcessed := vs.view.EventsProcessed + 1
+
+	var once sync.Once
+	commitFunc := func() {
+		once.Do(func() {
+			vs.mu.Lock()
+			vs.rows[groupKeyStr] = newRowState
+			vs.view.EventsProcessed = newEventsProcessed
+			vs.view.UpdatedAt = time.Now().UTC()
+			vs.mu.Unlock()
+			vs.processMu.Unlock()
+		})
+	}
+
+	rollbackFunc := func() {
+		once.Do(func() {
+			vs.processMu.Unlock()
+		})
+	}
+
+	return persisted, newEventsProcessed, commitFunc, rollbackFunc, nil
+}
+
 
 // GetRows renders the current materialized table into an array of JSON-compatible row maps.
 func (vs *ViewState) GetRows() []map[string]any {

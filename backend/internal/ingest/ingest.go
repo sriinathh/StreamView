@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,11 @@ func NewIngestionService(streamRepo repository.StreamRepository) *IngestionServi
 
 // Ingest validates and enqueues a raw event for the specified stream.
 func (s *IngestionService) Ingest(ctx context.Context, streamID string, rawPayload json.RawMessage) (*models.Event, error) {
+	return s.IngestWithKey(ctx, streamID, rawPayload, "")
+}
+
+// IngestWithKey validates and enqueues an event, utilizing a deterministic idempotency key if supplied.
+func (s *IngestionService) IngestWithKey(ctx context.Context, streamID string, rawPayload json.RawMessage, idempotencyKey string) (*models.Event, error) {
 	if len(rawPayload) == 0 {
 		return nil, ErrEmptyPayload
 	}
@@ -56,6 +62,15 @@ func (s *IngestionService) Ingest(ctx context.Context, streamID string, rawPaylo
 		return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
 
+	// Extract idempotency key from payload if not passed as header/argument
+	if idempotencyKey == "" {
+		if k, ok := payloadMap["idempotency_key"].(string); ok && k != "" {
+			idempotencyKey = k
+		} else if k, ok := payloadMap["event_id"].(string); ok && k != "" {
+			idempotencyKey = k
+		}
+	}
+
 	// Validate schema required fields if specified
 	for _, field := range stream.Fields {
 		if field.Required {
@@ -65,12 +80,23 @@ func (s *IngestionService) Ingest(ctx context.Context, streamID string, rawPaylo
 		}
 	}
 
-	eventID := generateID("evt_")
+	var eventID string
+	if idempotencyKey != "" {
+		if strings.HasPrefix(idempotencyKey, "evt_") {
+			eventID = idempotencyKey
+		} else {
+			eventID = fmt.Sprintf("evt_idemp_%s", idempotencyKey)
+		}
+	} else {
+		eventID = generateID("evt_")
+	}
+
 	event := &models.Event{
-		ID:         eventID,
-		StreamID:   streamID,
-		Payload:    rawPayload,
-		IngestedAt: time.Now().UTC(),
+		ID:             eventID,
+		StreamID:       streamID,
+		Payload:        rawPayload,
+		IngestedAt:     time.Now().UTC(),
+		IdempotencyKey: idempotencyKey,
 	}
 
 	s.mu.Lock()

@@ -18,6 +18,7 @@ type Config struct {
 	Server      ServerConfig
 	Database    DatabaseConfig
 	Redis       RedisConfig
+	Broker      BrokerConfig
 }
 
 // ServerConfig holds HTTP and gRPC server configuration options.
@@ -70,6 +71,16 @@ type RedisConfig struct {
 	Enabled      bool
 }
 
+// BrokerConfig holds Redpanda/Kafka distributed event log settings.
+type BrokerConfig struct {
+	Brokers      []string
+	Topic        string
+	GroupID      string
+	Enabled      bool
+	WriteTimeout time.Duration
+	ReadTimeout  time.Duration
+}
+
 // Load loads the configuration from environment variables with fallback defaults.
 func Load() *Config {
 	loadDotEnvFiles()
@@ -82,6 +93,12 @@ func Load() *Config {
 	redisURL := getEnv("REDIS_URL", "")
 	if redisURL == "" {
 		redisURL = fmt.Sprintf("redis://localhost:%d/0", redisPort)
+	}
+
+	brokerBrokers := getEnv("KAFKA_BROKERS", "localhost:9092")
+	brokersList := strings.Split(brokerBrokers, ",")
+	for i := range brokersList {
+		brokersList[i] = strings.TrimSpace(brokersList[i])
 	}
 
 	return &Config{
@@ -119,6 +136,14 @@ func Load() *Config {
 			ReadTimeout:  getEnvAsDuration("REDIS_READ_TIMEOUT", 2*time.Second),
 			WriteTimeout: getEnvAsDuration("REDIS_WRITE_TIMEOUT", 2*time.Second),
 			Enabled:      getEnvAsBool("REDIS_ENABLED", true),
+		},
+		Broker: BrokerConfig{
+			Brokers:      brokersList,
+			Topic:        getEnv("KAFKA_TOPIC", "streamview.events"),
+			GroupID:      getEnv("KAFKA_GROUP_ID", "streamview-engine-group"),
+			Enabled:      getEnvAsBool("BROKER_ENABLED", true),
+			WriteTimeout: getEnvAsDuration("KAFKA_WRITE_TIMEOUT", 10*time.Second),
+			ReadTimeout:  getEnvAsDuration("KAFKA_READ_TIMEOUT", 10*time.Second),
 		},
 	}
 }

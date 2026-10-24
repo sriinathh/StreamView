@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sriinathh/streamview/internal/broker"
 	"github.com/sriinathh/streamview/internal/cache"
 	"github.com/sriinathh/streamview/internal/engine"
 	"github.com/sriinathh/streamview/internal/ingest"
+	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/models"
 	"github.com/sriinathh/streamview/internal/repository"
 )
@@ -26,6 +28,7 @@ type StreamService struct {
 	engine   *engine.Engine
 	viewRepo repository.ViewRepository
 	cache    *cache.RedisClient
+	producer *broker.Producer
 }
 
 // NewStreamService initializes a StreamService.
@@ -35,6 +38,11 @@ func NewStreamService(repo repository.StreamRepository, ingestSvc *ingest.Ingest
 		ingest: ingestSvc,
 		engine: eng,
 	}
+}
+
+// SetBrokerProducer attaches a Redpanda/Kafka producer for durable event publishing.
+func (s *StreamService) SetBrokerProducer(producer *broker.Producer) {
+	s.producer = producer
 }
 
 // SetViewRepo attaches a ViewRepository to persist aggregate states on event ingestion.
@@ -137,31 +145,63 @@ func (s *StreamService) CountStreams(ctx context.Context) (int, error) {
 }
 
 func (s *StreamService) IngestEvent(ctx context.Context, streamID string, rawPayload []byte) (*models.Event, error) {
-	event, err := s.ingest.Ingest(ctx, streamID, rawPayload)
+	return s.IngestEventWithKey(ctx, streamID, rawPayload, "")
+}
+
+// IngestEventWithKey accepts an optional idempotencyKey for deterministic deduplication across client retries.
+func (s *StreamService) IngestEventWithKey(ctx context.Context, streamID string, rawPayload []byte, idempotencyKey string) (*models.Event, error) {
+	event, err := s.ingest.IngestWithKey(ctx, streamID, rawPayload, idempotencyKey)
 	if err != nil {
+		metrics.Get().EventsRejected.WithLabelValues("validation").Inc()
 		return nil, err
 	}
 
-	// Trigger real-time incremental materialization in the engine
-	if s.engine != nil {
-		s.engine.ProcessEvent(event)
+	// When durable message broker is enabled, publish to Redpanda and wait for ack.
+	// No silent in-memory fallback: if durable publishing fails, an error is returned.
+	if s.producer != nil {
+		if err := s.producer.Publish(ctx, event); err != nil {
+			return nil, fmt.Errorf("durable broker ingestion failed: %w", err)
+		}
+		metrics.Get().EventsAccepted.Inc()
+		return event, nil
 	}
 
-	// Persist aggregate state to PostgreSQL and invalidate view cache
+	// Standalone / direct mode (when broker is disabled)
 	if s.viewRepo != nil && s.engine != nil {
-		views := s.engine.ListViews()
-		for _, v := range views {
-			if v.StreamID == streamID {
-				if state, err := s.engine.GetViewState(v.ID); err == nil {
-					accumulators := state.ExportAccumulatorStates()
-					_ = s.viewRepo.SaveAggregateStates(ctx, v.ID, accumulators)
-					_ = s.viewRepo.UpdateEventsProcessed(ctx, v.ID, v.EventsProcessed)
-				}
-				if s.cache != nil {
-					s.cache.Del(ctx, cache.KeyViewData(v.ID))
-				}
-			}
+		dedupe := models.ProcessedEvent{
+			StreamID:    streamID,
+			EventID:     event.ID,
+			Status:      "processed",
+			ProcessedAt: time.Now().UTC(),
 		}
+
+		updates, commitInMem, rollbackInMem, pErr := s.engine.PreviewProcessEvent(event)
+		if pErr == nil {
+			alreadyProcessed, err := s.viewRepo.ApplyTransactionalEventDedupeAndUpdate(ctx, dedupe, updates)
+			if err == nil {
+				if alreadyProcessed {
+					rollbackInMem()
+					return event, nil
+				}
+				commitInMem()
+				if s.cache != nil {
+					for _, u := range updates {
+						s.cache.Del(ctx, cache.KeyViewData(u.ViewID))
+					}
+					s.cache.Publish(ctx, cache.ChannelEvents, map[string]any{
+						"stream_id": streamID,
+						"event_id":  event.ID,
+					})
+				}
+				return event, nil
+			}
+			rollbackInMem()
+		}
+	}
+
+	// In-memory fallback (e.g. unit tests without repository)
+	if s.engine != nil {
+		s.engine.ProcessEvent(event)
 	}
 
 	if s.cache != nil {

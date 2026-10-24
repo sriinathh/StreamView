@@ -90,6 +90,60 @@ func (e *Engine) ProcessEvent(event *models.Event) {
 	}
 }
 
+// PreviewProcessEvent calculates aggregate updates for all subscribed views without mutating in-memory state.
+// It returns a slice of ViewAggregateUpdate to persist in PostgreSQL, commitInMem (to call after DB commit),
+// and rollbackInMem (to call if DB transaction fails or aborts).
+func (e *Engine) PreviewProcessEvent(event *models.Event) ([]models.ViewAggregateUpdate, func(), func(), error) {
+	e.mu.RLock()
+	viewIDs := append([]string(nil), e.streamViews[event.StreamID]...)
+	e.mu.RUnlock()
+
+	var updates []models.ViewAggregateUpdate
+	var commitFuncs []func()
+	var rollbackFuncs []func()
+
+	for _, vid := range viewIDs {
+		e.mu.RLock()
+		state, ok := e.views[vid]
+		e.mu.RUnlock()
+		if !ok {
+			continue
+		}
+
+		persistedRow, newEventsProcessed, commit, rollback, err := state.PreviewProcessEvent(event)
+		if err != nil {
+			// Roll back any previously acquired locks
+			for _, fn := range rollbackFuncs {
+				fn()
+			}
+			return nil, nil, nil, err
+		}
+
+		updates = append(updates, models.ViewAggregateUpdate{
+			ViewID:          vid,
+			EventsProcessed: newEventsProcessed,
+			States:          []models.PersistedRowState{persistedRow},
+		})
+		commitFuncs = append(commitFuncs, commit)
+		rollbackFuncs = append(rollbackFuncs, rollback)
+	}
+
+	commitInMem := func() {
+		for _, fn := range commitFuncs {
+			fn()
+		}
+	}
+
+	rollbackInMem := func() {
+		for _, fn := range rollbackFuncs {
+			fn()
+		}
+	}
+
+	return updates, commitInMem, rollbackInMem, nil
+}
+
+
 // GetViewState returns the ViewState for a given view ID.
 func (e *Engine) GetViewState(viewID string) (*materializedview.ViewState, error) {
 	e.mu.RLock()

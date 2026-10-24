@@ -36,15 +36,17 @@ type CreateStreamRequest struct {
 
 // Event represents an individual record ingested into a stream.
 type Event struct {
-	ID         string          `json:"id"`
-	StreamID   string          `json:"stream_id"`
-	Payload    json.RawMessage `json:"payload"`
-	IngestedAt time.Time       `json:"ingested_at"`
+	ID             string          `json:"id"`
+	StreamID       string          `json:"stream_id"`
+	Payload        json.RawMessage `json:"payload"`
+	IngestedAt     time.Time       `json:"ingested_at"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
 
 // IngestEventRequest represents the request body to ingest an event.
 type IngestEventRequest struct {
-	Payload json.RawMessage `json:"payload"`
+	Payload        json.RawMessage `json:"payload"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
 
 // IngestEventResponse represents the response after successful event ingestion.
@@ -120,3 +122,21 @@ type PersistedRowState struct {
 	GroupVal     any                            `json:"group_val"`
 	Accumulators map[string]AccumulatorSnapshot `json:"accumulators"`
 }
+
+// ProcessedEvent represents a deduplication record stored in PostgreSQL.
+type ProcessedEvent struct {
+	StreamID    string    `json:"stream_id"`
+	EventID     string    `json:"event_id"`
+	Partition   int       `json:"partition"`
+	Offset      int64     `json:"offset"`
+	Status      string    `json:"status"` // e.g. "processed", "poison_malformed", "skipped"
+	ProcessedAt time.Time `json:"processed_at"`
+}
+
+// ViewAggregateUpdate bundles an atomic aggregate state update for a single view.
+type ViewAggregateUpdate struct {
+	ViewID          string              `json:"view_id"`
+	EventsProcessed int64               `json:"events_processed"`
+	States          []PersistedRowState `json:"states"`
+}
+
