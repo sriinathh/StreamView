@@ -11,6 +11,7 @@ import (
 
 	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/models"
+	"github.com/sriinathh/streamview/internal/tenant"
 )
 
 var (
@@ -35,6 +36,7 @@ type ViewRepository interface {
 	UpdateEventsProcessed(ctx context.Context, viewID string, count int64) error
 	SaveAggregateStates(ctx context.Context, viewID string, states []PersistedRowState) error
 	GetAggregateStates(ctx context.Context, viewID string) ([]PersistedRowState, error)
+	GetAggregateStateByGroupKey(ctx context.Context, viewID, groupKey string) (*PersistedRowState, error)
 	ApplyTransactionalEventDedupeAndUpdate(ctx context.Context, dedupe models.ProcessedEvent, updates []models.ViewAggregateUpdate) (alreadyProcessed bool, err error)
 	RecordProcessedEvent(ctx context.Context, dedupe models.ProcessedEvent) error
 	IsEventProcessed(ctx context.Context, streamID, eventID string) (bool, error)
@@ -57,23 +59,23 @@ func (r *PostgresViewRepository) Create(ctx context.Context, view *models.View) 
 		return fmt.Errorf("failed to marshal view aggregates: %w", err)
 	}
 
-	query := `
-		INSERT INTO views (id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`
+	windowJSON := []byte("{}")
+	if view.Window != nil {
+		if wj, err := json.Marshal(view.Window); err == nil {
+			windowJSON = wj
+		}
+	}
 
-	_, err = r.db.ExecContext(ctx, query,
-		view.ID,
-		view.Name,
-		view.Description,
-		view.StreamID,
-		view.GroupBy,
-		aggsJSON,
-		view.Status,
-		view.EventsProcessed,
-		view.CreatedAt,
-		view.UpdatedAt,
-	)
+	query := `INSERT INTO views (id, name, description, stream_id, group_by, aggregates, "window", status, events_processed, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+	args := []any{view.ID, view.Name, view.Description, view.StreamID, view.GroupBy, aggsJSON, windowJSON, view.Status, view.EventsProcessed, view.CreatedAt, view.UpdatedAt}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query = `INSERT INTO views (id, name, description, stream_id, group_by, aggregates, "window", status, events_processed, created_at, updated_at, workspace_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+		args = append(args, workspaceID)
+		view.WorkspaceID = workspaceID
+	}
+	_, err = r.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		if strings.Contains(err.Error(), "unique") || strings.Contains(err.Error(), "23505") {
 			return fmt.Errorf("%w: %s", ErrViewAlreadyExists, view.Name)
@@ -87,15 +89,20 @@ func (r *PostgresViewRepository) Create(ctx context.Context, view *models.View) 
 // GetByID returns a view definition by ID.
 func (r *PostgresViewRepository) GetByID(ctx context.Context, id string) (*models.View, error) {
 	query := `
-		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at
+		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at, COALESCE("window", '{}'::jsonb), workspace_id
 		FROM views
 		WHERE id = $1
 	`
+	args := []any{id}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query += ` AND workspace_id = $2`
+		args = append(args, workspaceID)
+	}
 
 	var v models.View
-	var aggsJSON []byte
+	var aggsJSON, windowJSON []byte
 
-	err := r.db.QueryRowContext(ctx, query, id).Scan(
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(
 		&v.ID,
 		&v.Name,
 		&v.Description,
@@ -106,6 +113,8 @@ func (r *PostgresViewRepository) GetByID(ctx context.Context, id string) (*model
 		&v.EventsProcessed,
 		&v.CreatedAt,
 		&v.UpdatedAt,
+		&windowJSON,
+		&v.WorkspaceID,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -117,6 +126,12 @@ func (r *PostgresViewRepository) GetByID(ctx context.Context, id string) (*model
 	if len(aggsJSON) > 0 {
 		_ = json.Unmarshal(aggsJSON, &v.Aggregates)
 	}
+	if len(windowJSON) > 0 && string(windowJSON) != "{}" && string(windowJSON) != "null" {
+		var w models.WindowDefinition
+		if err := json.Unmarshal(windowJSON, &w); err == nil && w.Type != "" {
+			v.Window = &w
+		}
+	}
 
 	return &v, nil
 }
@@ -124,15 +139,20 @@ func (r *PostgresViewRepository) GetByID(ctx context.Context, id string) (*model
 // GetByName returns a view definition by Name.
 func (r *PostgresViewRepository) GetByName(ctx context.Context, name string) (*models.View, error) {
 	query := `
-		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at
+		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at, COALESCE("window", '{}'::jsonb), workspace_id
 		FROM views
 		WHERE name = $1
 	`
+	args := []any{name}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query += ` AND workspace_id = $2`
+		args = append(args, workspaceID)
+	}
 
 	var v models.View
-	var aggsJSON []byte
+	var aggsJSON, windowJSON []byte
 
-	err := r.db.QueryRowContext(ctx, query, name).Scan(
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(
 		&v.ID,
 		&v.Name,
 		&v.Description,
@@ -143,6 +163,8 @@ func (r *PostgresViewRepository) GetByName(ctx context.Context, name string) (*m
 		&v.EventsProcessed,
 		&v.CreatedAt,
 		&v.UpdatedAt,
+		&windowJSON,
+		&v.WorkspaceID,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -154,6 +176,12 @@ func (r *PostgresViewRepository) GetByName(ctx context.Context, name string) (*m
 	if len(aggsJSON) > 0 {
 		_ = json.Unmarshal(aggsJSON, &v.Aggregates)
 	}
+	if len(windowJSON) > 0 && string(windowJSON) != "{}" && string(windowJSON) != "null" {
+		var w models.WindowDefinition
+		if err := json.Unmarshal(windowJSON, &w); err == nil && w.Type != "" {
+			v.Window = &w
+		}
+	}
 
 	return &v, nil
 }
@@ -161,12 +189,16 @@ func (r *PostgresViewRepository) GetByName(ctx context.Context, name string) (*m
 // List returns all views ordered by created_at DESC.
 func (r *PostgresViewRepository) List(ctx context.Context) ([]*models.View, error) {
 	query := `
-		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at
+		SELECT id, name, description, stream_id, group_by, aggregates, status, events_processed, created_at, updated_at, COALESCE("window", '{}'::jsonb), workspace_id
 		FROM views
-		ORDER BY created_at DESC
 	`
-
-	rows, err := r.db.QueryContext(ctx, query)
+	args := []any{}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query += ` WHERE workspace_id = $1`
+		args = append(args, workspaceID)
+	}
+	query += ` ORDER BY created_at DESC`
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query views: %w", err)
 	}
@@ -175,7 +207,7 @@ func (r *PostgresViewRepository) List(ctx context.Context) ([]*models.View, erro
 	var views []*models.View
 	for rows.Next() {
 		var v models.View
-		var aggsJSON []byte
+		var aggsJSON, windowJSON []byte
 
 		if err := rows.Scan(
 			&v.ID,
@@ -188,12 +220,20 @@ func (r *PostgresViewRepository) List(ctx context.Context) ([]*models.View, erro
 			&v.EventsProcessed,
 			&v.CreatedAt,
 			&v.UpdatedAt,
+			&windowJSON,
+			&v.WorkspaceID,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan view row: %w", err)
 		}
 
 		if len(aggsJSON) > 0 {
 			_ = json.Unmarshal(aggsJSON, &v.Aggregates)
+		}
+		if len(windowJSON) > 0 && string(windowJSON) != "{}" && string(windowJSON) != "null" {
+			var w models.WindowDefinition
+			if err := json.Unmarshal(windowJSON, &w); err == nil && w.Type != "" {
+				v.Window = &w
+			}
 		}
 
 		views = append(views, &v)
@@ -209,7 +249,12 @@ func (r *PostgresViewRepository) List(ctx context.Context) ([]*models.View, erro
 // Delete deletes a view and cascades to view_aggregate_states.
 func (r *PostgresViewRepository) Delete(ctx context.Context, id string) error {
 	query := `DELETE FROM views WHERE id = $1`
-	res, err := r.db.ExecContext(ctx, query, id)
+	args := []any{id}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query += ` AND workspace_id = $2`
+		args = append(args, workspaceID)
+	}
+	res, err := r.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("failed to delete view: %w", err)
 	}
@@ -230,7 +275,12 @@ func (r *PostgresViewRepository) Delete(ctx context.Context, id string) error {
 func (r *PostgresViewRepository) Count(ctx context.Context) (int, error) {
 	query := `SELECT COUNT(*) FROM views`
 	var count int
-	if err := r.db.QueryRowContext(ctx, query).Scan(&count); err != nil {
+	args := []any{}
+	if workspaceID := tenant.WorkspaceID(ctx); workspaceID != "" {
+		query += ` WHERE workspace_id = $1`
+		args = append(args, workspaceID)
+	}
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("failed to count views: %w", err)
 	}
 	return count, nil
@@ -256,8 +306,8 @@ func (r *PostgresViewRepository) SaveAggregateStates(ctx context.Context, viewID
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO view_aggregate_states (view_id, group_key, group_val, accumulators, updated_at)
-		VALUES ($1, $2, $3, $4, NOW())
+		INSERT INTO view_aggregate_states (view_id, group_key, group_val, accumulators, updated_at, workspace_id)
+		SELECT $1, $2, $3, $4, NOW(), workspace_id FROM views WHERE id = $1
 		ON CONFLICT (view_id, group_key)
 		DO UPDATE SET
 			group_val = EXCLUDED.group_val,
@@ -288,41 +338,95 @@ func (r *PostgresViewRepository) SaveAggregateStates(ctx context.Context, viewID
 	return tx.Commit()
 }
 
-// GetAggregateStates retrieves all persisted accumulator rows for a view.
+// GetAggregateStates retrieves all persisted accumulator rows for a view (both lifetime and windowed).
 func (r *PostgresViewRepository) GetAggregateStates(ctx context.Context, viewID string) ([]PersistedRowState, error) {
+	var states []PersistedRowState
+
+	// 1. Query lifetime states
 	query := `
 		SELECT group_key, group_val, accumulators
 		FROM view_aggregate_states
 		WHERE view_id = $1
 		ORDER BY group_key ASC
 	`
-
 	rows, err := r.db.QueryContext(ctx, query, viewID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query aggregate states: %w", err)
+	if err == nil {
+		for rows.Next() {
+			var s PersistedRowState
+			var groupValJSON, accumulatorsJSON []byte
+			if err := rows.Scan(&s.GroupKey, &groupValJSON, &accumulatorsJSON); err == nil {
+				if len(groupValJSON) > 0 {
+					_ = json.Unmarshal(groupValJSON, &s.GroupVal)
+				}
+				if len(accumulatorsJSON) > 0 {
+					_ = json.Unmarshal(accumulatorsJSON, &s.Accumulators)
+				}
+				states = append(states, s)
+			}
+		}
+		rows.Close()
 	}
-	defer rows.Close()
 
-	var states []PersistedRowState
-	for rows.Next() {
-		var s PersistedRowState
-		var groupValJSON, accumulatorsJSON []byte
+	// Optimization (Phase 9): If lifetime states exist for this view, it is a non-windowed view.
+	// Return immediately to avoid a redundant second round-trip query on view_window_aggregate_states.
+	if len(states) > 0 {
+		return states, nil
+	}
 
-		if err := rows.Scan(&s.GroupKey, &groupValJSON, &accumulatorsJSON); err != nil {
-			return nil, fmt.Errorf("failed to scan aggregate state: %w", err)
+	// 2. Query windowed states only if no lifetime states were found
+	windowQuery := `
+		SELECT window_start, window_end, window_key, group_key, group_val, accumulators
+		FROM view_window_aggregate_states
+		WHERE view_id = $1
+		ORDER BY window_start ASC, group_key ASC
+	`
+	wRows, err := r.db.QueryContext(ctx, windowQuery, viewID)
+	if err == nil {
+		for wRows.Next() {
+			var s PersistedRowState
+			var wStart, wEnd time.Time
+			var groupValJSON, accumulatorsJSON []byte
+			if err := wRows.Scan(&wStart, &wEnd, &s.WindowKey, &s.GroupKey, &groupValJSON, &accumulatorsJSON); err == nil {
+				s.WindowStart = &wStart
+				s.WindowEnd = &wEnd
+				if len(groupValJSON) > 0 {
+					_ = json.Unmarshal(groupValJSON, &s.GroupVal)
+				}
+				if len(accumulatorsJSON) > 0 {
+					_ = json.Unmarshal(accumulatorsJSON, &s.Accumulators)
+				}
+				states = append(states, s)
+			}
 		}
-
-		if len(groupValJSON) > 0 {
-			_ = json.Unmarshal(groupValJSON, &s.GroupVal)
-		}
-		if len(accumulatorsJSON) > 0 {
-			_ = json.Unmarshal(accumulatorsJSON, &s.Accumulators)
-		}
-
-		states = append(states, s)
+		wRows.Close()
 	}
 
 	return states, nil
+}
+
+// GetAggregateStateByGroupKey retrieves a single group's accumulator row via the composite primary key index in O(1) time.
+func (r *PostgresViewRepository) GetAggregateStateByGroupKey(ctx context.Context, viewID, groupKey string) (*PersistedRowState, error) {
+	query := `
+		SELECT group_key, group_val, accumulators
+		FROM view_aggregate_states
+		WHERE view_id = $1 AND group_key = $2
+	`
+	var s PersistedRowState
+	var groupValJSON, accumulatorsJSON []byte
+	err := r.db.QueryRowContext(ctx, query, viewID, groupKey).Scan(&s.GroupKey, &groupValJSON, &accumulatorsJSON)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to query aggregate state for group %s: %w", groupKey, err)
+	}
+	if len(groupValJSON) > 0 {
+		_ = json.Unmarshal(groupValJSON, &s.GroupVal)
+	}
+	if len(accumulatorsJSON) > 0 {
+		_ = json.Unmarshal(accumulatorsJSON, &s.Accumulators)
+	}
+	return &s, nil
 }
 
 // ApplyTransactionalEventDedupeAndUpdate atomically checks deduplication in processed_events,
@@ -344,8 +448,8 @@ func (r *PostgresViewRepository) ApplyTransactionalEventDedupeAndUpdate(ctx cont
 
 	// 1. Transactional deduplication insert with ON CONFLICT DO NOTHING
 	dedupeQuery := `
-		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at)
-		VALUES ($1, $2, $3, $4, $5, NOW())
+		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at, workspace_id)
+		SELECT $1, $2, $3, $4, $5, NOW(), workspace_id FROM streams WHERE id = $1
 		ON CONFLICT (stream_id, event_id) DO NOTHING
 	`
 	res, err := tx.ExecContext(ctx, dedupeQuery, dedupe.StreamID, dedupe.EventID, dedupe.Partition, dedupe.Offset, dedupe.Status)
@@ -366,25 +470,85 @@ func (r *PostgresViewRepository) ApplyTransactionalEventDedupeAndUpdate(ctx cont
 		return true, nil
 	}
 
-	// 2. Apply all aggregate states updates inside the same transaction
+	// 2. Apply all aggregate states updates inside the same transaction with row-level locking & atomic merge
 	if len(updates) > 0 {
-		upsertStateQuery := `
-			INSERT INTO view_aggregate_states (view_id, group_key, group_val, accumulators, updated_at)
-			VALUES ($1, $2, $3, $4, NOW())
-			ON CONFLICT (view_id, group_key)
-			DO UPDATE SET
-				group_val = EXCLUDED.group_val,
-				accumulators = EXCLUDED.accumulators,
-				updated_at = NOW()
+		// Lifetime state queries
+		initLifetimeQuery := `
+			INSERT INTO view_aggregate_states (view_id, group_key, group_val, accumulators, updated_at, workspace_id)
+			SELECT $1, $2, $3, '{}'::jsonb, NOW(), workspace_id FROM views WHERE id = $1
+			ON CONFLICT (view_id, group_key) DO NOTHING
 		`
-		stateStmt, err := tx.PrepareContext(ctx, upsertStateQuery)
+		initLifetimeStmt, err := tx.PrepareContext(ctx, initLifetimeQuery)
 		if err != nil {
 			recordMetrics("error")
-			return false, fmt.Errorf("failed to prepare upsert aggregate state statement: %w", err)
+			return false, fmt.Errorf("failed to prepare init aggregate state statement: %w", err)
 		}
-		defer stateStmt.Close()
+		defer initLifetimeStmt.Close()
 
-		updateViewQuery := `UPDATE views SET events_processed = $1, updated_at = NOW() WHERE id = $2`
+		lockLifetimeQuery := `
+			SELECT accumulators
+			FROM view_aggregate_states
+			WHERE view_id = $1 AND group_key = $2
+			FOR UPDATE
+		`
+		lockLifetimeStmt, err := tx.PrepareContext(ctx, lockLifetimeQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare lock aggregate state statement: %w", err)
+		}
+		defer lockLifetimeStmt.Close()
+
+		updateLifetimeQuery := `
+			UPDATE view_aggregate_states
+			SET group_val = $1, accumulators = $2, updated_at = NOW()
+			WHERE view_id = $3 AND group_key = $4
+		`
+		updateLifetimeStmt, err := tx.PrepareContext(ctx, updateLifetimeQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare update aggregate state statement: %w", err)
+		}
+		defer updateLifetimeStmt.Close()
+
+		// Windowed state queries
+		initWindowQuery := `
+			INSERT INTO view_window_aggregate_states (view_id, window_start, window_end, window_key, group_key, group_val, accumulators, updated_at, workspace_id)
+			SELECT $1, $2, $3, $4, $5, $6, '{}'::jsonb, NOW(), workspace_id FROM views WHERE id = $1
+			ON CONFLICT (view_id, window_start, window_end, group_key) DO NOTHING
+		`
+		initWindowStmt, err := tx.PrepareContext(ctx, initWindowQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare init window aggregate state statement: %w", err)
+		}
+		defer initWindowStmt.Close()
+
+		lockWindowQuery := `
+			SELECT accumulators
+			FROM view_window_aggregate_states
+			WHERE view_id = $1 AND window_start = $2 AND window_end = $3 AND group_key = $4
+			FOR UPDATE
+		`
+		lockWindowStmt, err := tx.PrepareContext(ctx, lockWindowQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare lock window aggregate state statement: %w", err)
+		}
+		defer lockWindowStmt.Close()
+
+		updateWindowQuery := `
+			UPDATE view_window_aggregate_states
+			SET group_val = $1, accumulators = $2, updated_at = NOW()
+			WHERE view_id = $3 AND window_start = $4 AND window_end = $5 AND group_key = $6
+		`
+		updateWindowStmt, err := tx.PrepareContext(ctx, updateWindowQuery)
+		if err != nil {
+			recordMetrics("error")
+			return false, fmt.Errorf("failed to prepare update window aggregate state statement: %w", err)
+		}
+		defer updateWindowStmt.Close()
+
+		updateViewQuery := `UPDATE views SET events_processed = events_processed + 1, updated_at = NOW() WHERE id = $1`
 		viewStmt, err := tx.PrepareContext(ctx, updateViewQuery)
 		if err != nil {
 			recordMetrics("error")
@@ -398,19 +562,73 @@ func (r *PostgresViewRepository) ApplyTransactionalEventDedupeAndUpdate(ctx cont
 				if err != nil {
 					groupValJSON = []byte("null")
 				}
-				accumulatorsJSON, err := json.Marshal(s.Accumulators)
-				if err != nil {
-					recordMetrics("error")
-					return false, fmt.Errorf("failed to marshal accumulators for view %s group %s: %w", update.ViewID, s.GroupKey, err)
-				}
 
-				if _, err := stateStmt.ExecContext(ctx, update.ViewID, s.GroupKey, groupValJSON, accumulatorsJSON); err != nil {
-					recordMetrics("error")
-					return false, fmt.Errorf("failed to upsert aggregate state: %w", err)
+				if s.WindowStart != nil && s.WindowEnd != nil {
+					// 1. Ensure windowed row exists
+					if _, err := initWindowStmt.ExecContext(ctx, update.ViewID, *s.WindowStart, *s.WindowEnd, s.WindowKey, s.GroupKey, groupValJSON); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to init window aggregate state: %w", err)
+					}
+
+					// 2. Select FOR UPDATE to lock row against concurrent workers
+					var existingJSON []byte
+					if err := lockWindowStmt.QueryRowContext(ctx, update.ViewID, *s.WindowStart, *s.WindowEnd, s.GroupKey).Scan(&existingJSON); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to lock window aggregate state for update: %w", err)
+					}
+
+					var dbAccs map[string]models.AccumulatorSnapshot
+					if len(existingJSON) > 0 && string(existingJSON) != "{}" {
+						_ = json.Unmarshal(existingJSON, &dbAccs)
+					}
+
+					mergedAccs := mergeAccumulators(dbAccs, s.Accumulators, s.Deltas)
+					mergedJSON, err := json.Marshal(mergedAccs)
+					if err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to marshal merged window accumulators: %w", err)
+					}
+
+					// 3. Update locked windowed row
+					if _, err := updateWindowStmt.ExecContext(ctx, groupValJSON, mergedJSON, update.ViewID, *s.WindowStart, *s.WindowEnd, s.GroupKey); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to update window aggregate state: %w", err)
+					}
+				} else {
+					// 1. Ensure lifetime row exists
+					if _, err := initLifetimeStmt.ExecContext(ctx, update.ViewID, s.GroupKey, groupValJSON); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to init aggregate state: %w", err)
+					}
+
+					// 2. Select FOR UPDATE to lock row against concurrent workers
+					var existingJSON []byte
+					if err := lockLifetimeStmt.QueryRowContext(ctx, update.ViewID, s.GroupKey).Scan(&existingJSON); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to lock aggregate state for update: %w", err)
+					}
+
+					var dbAccs map[string]models.AccumulatorSnapshot
+					if len(existingJSON) > 0 && string(existingJSON) != "{}" {
+						_ = json.Unmarshal(existingJSON, &dbAccs)
+					}
+
+					mergedAccs := mergeAccumulators(dbAccs, s.Accumulators, s.Deltas)
+					mergedJSON, err := json.Marshal(mergedAccs)
+					if err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to marshal merged accumulators: %w", err)
+					}
+
+					// 3. Update locked lifetime row
+					if _, err := updateLifetimeStmt.ExecContext(ctx, groupValJSON, mergedJSON, update.ViewID, s.GroupKey); err != nil {
+						recordMetrics("error")
+						return false, fmt.Errorf("failed to update aggregate state: %w", err)
+					}
 				}
 			}
 
-			if _, err := viewStmt.ExecContext(ctx, update.EventsProcessed, update.ViewID); err != nil {
+			if _, err := viewStmt.ExecContext(ctx, update.ViewID); err != nil {
 				recordMetrics("error")
 				return false, fmt.Errorf("failed to update events_processed for view %s: %w", update.ViewID, err)
 			}
@@ -429,8 +647,8 @@ func (r *PostgresViewRepository) ApplyTransactionalEventDedupeAndUpdate(ctx cont
 // RecordProcessedEvent inserts a record into processed_events (e.g. for poison messages or standalone deduplication).
 func (r *PostgresViewRepository) RecordProcessedEvent(ctx context.Context, dedupe models.ProcessedEvent) error {
 	query := `
-		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at)
-		VALUES ($1, $2, $3, $4, $5, NOW())
+		INSERT INTO processed_events (stream_id, event_id, partition, offset_num, status, processed_at, workspace_id)
+		SELECT $1, $2, $3, $4, $5, NOW(), workspace_id FROM streams WHERE id = $1
 		ON CONFLICT (stream_id, event_id) DO UPDATE SET
 			status = EXCLUDED.status,
 			processed_at = NOW()
@@ -447,3 +665,58 @@ func (r *PostgresViewRepository) IsEventProcessed(ctx context.Context, streamID,
 	return exists, err
 }
 
+// mergeAccumulators atomically blends existing database accumulators with incoming event deltas.
+func mergeAccumulators(dbAccs map[string]models.AccumulatorSnapshot, newAccs map[string]models.AccumulatorSnapshot, deltas map[string]models.AccumulatorSnapshot) map[string]models.AccumulatorSnapshot {
+	if len(dbAccs) == 0 {
+		return newAccs
+	}
+
+	result := make(map[string]models.AccumulatorSnapshot, len(dbAccs))
+	for k, v := range dbAccs {
+		result[k] = v
+	}
+
+	if len(deltas) > 0 {
+		for alias, d := range deltas {
+			curr, exists := result[alias]
+			if !exists {
+				result[alias] = d
+				continue
+			}
+			curr.Count += d.Count
+			curr.Sum += d.Sum
+			if d.HasVal {
+				if !curr.HasVal || d.Min < curr.Min {
+					curr.Min = d.Min
+				}
+				if !curr.HasVal || d.Max > curr.Max {
+					curr.Max = d.Max
+				}
+				curr.HasVal = true
+			}
+			result[alias] = curr
+		}
+		return result
+	}
+
+	for alias, n := range newAccs {
+		curr, exists := result[alias]
+		if !exists {
+			result[alias] = n
+			continue
+		}
+		curr.Count += n.Count
+		curr.Sum += n.Sum
+		if n.HasVal {
+			if !curr.HasVal || n.Min < curr.Min {
+				curr.Min = n.Min
+			}
+			if !curr.HasVal || n.Max > curr.Max {
+				curr.Max = n.Max
+			}
+			curr.HasVal = true
+		}
+		result[alias] = curr
+	}
+	return result
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ const maxEventsPerStream = 1000
 // IngestionService coordinates event validation, ID generation, and memory buffering.
 type IngestionService struct {
 	streamRepo repository.StreamRepository
+	eventRepo  repository.EventRepository
 	mu         sync.RWMutex
 	buffers    map[string][]*models.Event // streamID -> list of events
 }
@@ -37,6 +39,10 @@ func NewIngestionService(streamRepo repository.StreamRepository) *IngestionServi
 		streamRepo: streamRepo,
 		buffers:    make(map[string][]*models.Event),
 	}
+}
+
+func (s *IngestionService) SetEventRepository(eventRepo repository.EventRepository) {
+	s.eventRepo = eventRepo
 }
 
 // Ingest validates and enqueues a raw event for the specified stream.
@@ -80,6 +86,19 @@ func (s *IngestionService) IngestWithKey(ctx context.Context, streamID string, r
 		}
 	}
 
+	ingestedAt := time.Now().UTC()
+	eventTime := ingestedAt
+
+	// Extract event_time from payload if present (support "event_time", "timestamp", "occurred_at")
+	for _, key := range []string{"event_time", "timestamp", "occurred_at"} {
+		if rawVal, ok := payloadMap[key]; ok && rawVal != nil {
+			if parsed, ok := parseEventTime(rawVal); ok {
+				eventTime = parsed
+				break
+			}
+		}
+	}
+
 	var eventID string
 	if idempotencyKey != "" {
 		if strings.HasPrefix(idempotencyKey, "evt_") {
@@ -95,7 +114,8 @@ func (s *IngestionService) IngestWithKey(ctx context.Context, streamID string, r
 		ID:             eventID,
 		StreamID:       streamID,
 		Payload:        rawPayload,
-		IngestedAt:     time.Now().UTC(),
+		EventTime:      eventTime,
+		IngestedAt:     ingestedAt,
 		IdempotencyKey: idempotencyKey,
 	}
 
@@ -112,11 +132,70 @@ func (s *IngestionService) IngestWithKey(ctx context.Context, streamID string, r
 	return event, nil
 }
 
+// IngestWithTime ingests an event with an explicit event time override if provided.
+func (s *IngestionService) IngestWithTime(ctx context.Context, streamID string, rawPayload json.RawMessage, idempotencyKey string, explicitEventTime *time.Time) (*models.Event, error) {
+	evt, err := s.IngestWithKey(ctx, streamID, rawPayload, idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	if explicitEventTime != nil && !explicitEventTime.IsZero() {
+		evt.EventTime = explicitEventTime.UTC()
+	}
+	return evt, nil
+}
+
+func parseEventTime(val any) (time.Time, bool) {
+	switch v := val.(type) {
+	case string:
+		if v == "" {
+			return time.Time{}, false
+		}
+		layouts := []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05Z07:00",
+			"2006-01-02 15:04:05",
+			"2006-01-02",
+		}
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, v); err == nil {
+				return t.UTC(), true
+			}
+		}
+		if num, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return parseEpoch(num), true
+		}
+	case float64:
+		return parseEpoch(int64(v)), true
+	case int64:
+		return parseEpoch(v), true
+	case int:
+		return parseEpoch(int64(v)), true
+	}
+	return time.Time{}, false
+}
+
+func parseEpoch(num int64) time.Time {
+	if num > 1e18 {
+		return time.Unix(0, num).UTC()
+	}
+	if num > 1e14 {
+		return time.Unix(0, num*1e3).UTC()
+	}
+	if num > 1e11 {
+		return time.Unix(0, num*1e6).UTC()
+	}
+	return time.Unix(num, 0).UTC()
+}
+
 // GetEvents returns recent buffered events for a stream up to the given limit.
 func (s *IngestionService) GetEvents(ctx context.Context, streamID string, limit int) ([]*models.Event, error) {
 	// Verify stream exists
 	if _, err := s.streamRepo.GetByID(ctx, streamID); err != nil {
 		return nil, ErrStreamNotFound
+	}
+	if s.eventRepo != nil {
+		return s.eventRepo.List(ctx, streamID, limit)
 	}
 
 	s.mu.RLock()

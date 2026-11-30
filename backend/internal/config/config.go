@@ -15,10 +15,33 @@ import (
 type Config struct {
 	Environment string
 	LogLevel    string
+	Mode        string // "combined", "api", "worker"
 	Server      ServerConfig
 	Database    DatabaseConfig
 	Redis       RedisConfig
 	Broker      BrokerConfig
+	Worker      WorkerConfig
+	SaaS        SaaSConfig
+}
+
+type SaaSConfig struct {
+	Enabled               bool
+	PublicAppURL          string
+	EmailProvider         string
+	EmailAPIKey           string
+	EmailFrom             string
+	RazorpayKeyID         string
+	RazorpayKeySecret     string
+	RazorpayWebhookSecret string
+	CORSAllowedOrigins    []string
+}
+
+// WorkerConfig holds independent worker process coordination settings (Phase 8).
+type WorkerConfig struct {
+	ID              string
+	Concurrency     int
+	ShutdownTimeout time.Duration
+	HealthPort      int
 }
 
 // ServerConfig holds HTTP and gRPC server configuration options.
@@ -101,9 +124,32 @@ func Load() *Config {
 		brokersList[i] = strings.TrimSpace(brokersList[i])
 	}
 
+	mode := strings.ToLower(getEnv("STREAMVIEW_MODE", getEnv("APP_MODE", "combined")))
+	if mode == "" {
+		mode = "combined"
+	}
+
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "node"
+	}
+	defaultWorkerID := fmt.Sprintf("worker-%s-%d", hostname, os.Getpid())
+	workerID := getEnv("WORKER_ID", defaultWorkerID)
+	workerHealthPort := getEnvAsInt("WORKER_HEALTH_PORT", 8081)
+	workerConcurrency := getEnvAsInt("WORKER_CONCURRENCY", 1)
+	if workerConcurrency < 1 {
+		workerConcurrency = 1
+	}
+	workerShutdownTimeout := getEnvAsDuration("WORKER_SHUTDOWN_TIMEOUT", 10*time.Second)
+	corsOrigins := strings.Split(getEnv("CORS_ALLOWED_ORIGINS", ""), ",")
+	if len(corsOrigins) == 1 && strings.TrimSpace(corsOrigins[0]) == "" && getEnv("SAAS_ENABLED", "false") == "true" && getEnv("APP_ENV", "development") == "development" {
+		corsOrigins = []string{"http://localhost:5173"}
+	}
+
 	return &Config{
 		Environment: getEnv("APP_ENV", "development"),
 		LogLevel:    getEnv("LOG_LEVEL", "info"),
+		Mode:        mode,
 		Server: ServerConfig{
 			Host:              getEnv("SERVER_HOST", "0.0.0.0"),
 			Port:              port,
@@ -117,7 +163,7 @@ func Load() *Config {
 			Host:            getEnv("POSTGRES_HOST", getEnv("DB_HOST", "localhost")),
 			Port:            dbPort,
 			User:            getEnv("POSTGRES_USER", getEnv("DB_USER", "streamview_user")),
-			Password:        getEnv("POSTGRES_PASSWORD", getEnv("DB_PASSWORD", "StreamView@2026")),
+			Password:        getEnv("POSTGRES_PASSWORD", getEnv("DB_PASSWORD", "")),
 			Database:        getEnv("POSTGRES_DB", getEnv("DB_NAME", "streamview_dev")),
 			SSLMode:         getEnv("POSTGRES_SSLMODE", getEnv("DB_SSLMODE", "disable")),
 			MaxOpenConns:    getEnvAsInt("DB_MAX_OPEN_CONNS", 25),
@@ -145,7 +191,85 @@ func Load() *Config {
 			WriteTimeout: getEnvAsDuration("KAFKA_WRITE_TIMEOUT", 10*time.Second),
 			ReadTimeout:  getEnvAsDuration("KAFKA_READ_TIMEOUT", 10*time.Second),
 		},
+		Worker: WorkerConfig{
+			ID:              workerID,
+			Concurrency:     workerConcurrency,
+			ShutdownTimeout: workerShutdownTimeout,
+			HealthPort:      workerHealthPort,
+		},
+		SaaS: SaaSConfig{
+			Enabled:               getEnvAsBool("SAAS_ENABLED", false),
+			PublicAppURL:          strings.TrimRight(getEnv("PUBLIC_APP_URL", ""), "/"),
+			EmailProvider:         strings.ToLower(getEnv("EMAIL_PROVIDER", "resend")),
+			EmailAPIKey:           getEnv("RESEND_API_KEY", ""),
+			EmailFrom:             getEnv("EMAIL_FROM", ""),
+			RazorpayKeyID:         getEnv("RAZORPAY_KEY_ID", ""),
+			RazorpayKeySecret:     getEnv("RAZORPAY_KEY_SECRET", ""),
+			RazorpayWebhookSecret: getEnv("RAZORPAY_WEBHOOK_SECRET", ""),
+			CORSAllowedOrigins:    corsOrigins,
+		},
 	}
+}
+
+// Validate validates that configuration settings are consistent and well-formed.
+func (c *Config) Validate() error {
+	switch c.Mode {
+	case "combined", "api", "worker":
+	default:
+		return fmt.Errorf("invalid execution mode '%s' (allowed: combined, api, worker)", c.Mode)
+	}
+
+	if c.Mode == "combined" || c.Mode == "api" {
+		if c.Server.Port <= 0 || c.Server.Port > 65535 {
+			return fmt.Errorf("invalid server port: %d", c.Server.Port)
+		}
+		if c.Server.GRPCPort <= 0 || c.Server.GRPCPort > 65535 {
+			return fmt.Errorf("invalid gRPC port: %d", c.Server.GRPCPort)
+		}
+	}
+
+	if c.Mode == "worker" {
+		if c.Worker.HealthPort <= 0 || c.Worker.HealthPort > 65535 {
+			return fmt.Errorf("invalid worker health port: %d", c.Worker.HealthPort)
+		}
+		if strings.TrimSpace(c.Worker.ID) == "" {
+			return fmt.Errorf("worker ID cannot be empty in worker mode")
+		}
+	}
+
+	if c.Broker.Enabled {
+		if len(c.Broker.Brokers) == 0 {
+			return fmt.Errorf("broker is enabled but no broker addresses specified")
+		}
+		if strings.TrimSpace(c.Broker.Topic) == "" {
+			return fmt.Errorf("broker is enabled but topic name is empty")
+		}
+		if strings.TrimSpace(c.Broker.GroupID) == "" {
+			return fmt.Errorf("broker is enabled but consumer group ID is empty")
+		}
+	}
+
+	if c.SaaS.Enabled {
+		if c.Database.Password == "" && os.Getenv("DATABASE_URL") == "" {
+			return fmt.Errorf("SAAS_ENABLED requires DATABASE_URL or POSTGRES_PASSWORD")
+		}
+		if c.SaaS.EmailProvider != "resend" {
+			return fmt.Errorf("unsupported EMAIL_PROVIDER %q (allowed: resend)", c.SaaS.EmailProvider)
+		}
+		if c.Environment != "development" {
+			if c.SaaS.PublicAppURL == "" {
+				return fmt.Errorf("SAAS_ENABLED requires PUBLIC_APP_URL outside development")
+			}
+			if c.SaaS.EmailAPIKey == "" || c.SaaS.EmailFrom == "" {
+				return fmt.Errorf("SAAS_ENABLED requires RESEND_API_KEY and EMAIL_FROM outside development")
+			}
+			if len(c.SaaS.CORSAllowedOrigins) == 0 || (len(c.SaaS.CORSAllowedOrigins) == 1 && strings.TrimSpace(c.SaaS.CORSAllowedOrigins[0]) == "") {
+				return fmt.Errorf("SAAS_ENABLED requires CORS_ALLOWED_ORIGINS outside development")
+			}
+		}
+	}
+
+	return nil
 }
 
 // loadDotEnvFiles scans likely locations for .env files without requiring third-party libraries.

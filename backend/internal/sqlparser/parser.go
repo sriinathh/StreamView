@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/sriinathh/streamview/internal/models"
 )
 
 var (
@@ -226,6 +229,51 @@ func (p *Parser) parseCreateMaterializedView() (*CreateMaterializedViewStmt, err
 		groupByField = groupTok.Literal
 	}
 
+	// Optional TUMBLING WINDOW or SLIDING WINDOW clause
+	var windowDef *models.WindowDefinition
+	if p.peek().Type == TokenTumbling {
+		p.advance() // TUMBLING
+		if err := p.expect(TokenWindow); err != nil {
+			return nil, err
+		}
+		dur, err := p.parseDuration()
+		if err != nil {
+			return nil, err
+		}
+		windowDef = &models.WindowDefinition{
+			Type:     models.WindowTypeTumbling,
+			Duration: dur,
+			Slide:    dur,
+		}
+	} else if p.peek().Type == TokenSliding {
+		p.advance() // SLIDING
+		if err := p.expect(TokenWindow); err != nil {
+			return nil, err
+		}
+		dur, err := p.parseDuration()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(TokenSlide); err != nil {
+			return nil, err
+		}
+		slide, err := p.parseDuration()
+		if err != nil {
+			return nil, err
+		}
+		windowDef = &models.WindowDefinition{
+			Type:     models.WindowTypeSliding,
+			Duration: dur,
+			Slide:    slide,
+		}
+	}
+
+	if windowDef != nil {
+		if err := windowDef.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSyntax, err)
+		}
+	}
+
 	// Consume optional trailing semicolon
 	if p.peek().Type == TokenSemicolon {
 		p.advance()
@@ -241,7 +289,48 @@ func (p *Parser) parseCreateMaterializedView() (*CreateMaterializedViewStmt, err
 		StreamName:  streamName,
 		GroupBy:     groupByField,
 		Aggregates:  aggregates,
+		Window:      windowDef,
 	}, nil
+}
+
+func (p *Parser) parseDuration() (time.Duration, error) {
+	tok := p.peek()
+	if tok.Type == TokenNumber {
+		p.advance()
+		val, err := strconv.ParseInt(tok.Literal, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%w: invalid duration number '%s'", ErrInvalidSyntax, tok.Literal)
+		}
+		unitTok := p.advance()
+		switch unitTok.Type {
+		case TokenSecond:
+			return time.Duration(val) * time.Second, nil
+		case TokenMinute:
+			return time.Duration(val) * time.Minute, nil
+		case TokenHour:
+			return time.Duration(val) * time.Hour, nil
+		default:
+			unitStr := strings.ToUpper(unitTok.Literal)
+			switch unitStr {
+			case "SECOND", "SECONDS", "S":
+				return time.Duration(val) * time.Second, nil
+			case "MINUTE", "MINUTES", "M":
+				return time.Duration(val) * time.Minute, nil
+			case "HOUR", "HOURS", "H":
+				return time.Duration(val) * time.Hour, nil
+			default:
+				return 0, fmt.Errorf("%w: expected time unit (SECONDS, MINUTES, HOURS), got '%s'", ErrInvalidSyntax, unitTok.Literal)
+			}
+		}
+	} else if tok.Type == TokenString || tok.Type == TokenIdentifier {
+		p.advance()
+		dur, err := time.ParseDuration(tok.Literal)
+		if err != nil {
+			return 0, fmt.Errorf("%w: invalid duration format '%s' (e.g. 10s, 1m, 1h)", ErrInvalidSyntax, tok.Literal)
+		}
+		return dur, nil
+	}
+	return 0, fmt.Errorf("%w: expected duration, got '%s'", ErrInvalidSyntax, tok.Literal)
 }
 
 func (p *Parser) parseSelect() (*SelectStmt, error) {

@@ -24,7 +24,8 @@ const (
 	TTLViewData    = 15 * time.Second
 
 	// Pub/Sub Channels
-	ChannelEvents = "streamview:channel:events"
+	ChannelEvents           = "streamview:channel:events"
+	ChannelViewInvalidation = "streamview:channel:view_invalidation"
 )
 
 // RedisClient wraps go-redis client with graceful degradation and safe serialization.
@@ -187,6 +188,44 @@ func (c *RedisClient) Publish(ctx context.Context, channel string, message any) 
 	defer cancel()
 
 	_ = c.client.Publish(ctx, channel, payload).Err()
+}
+
+// Subscribe listens on a Redis Pub/Sub channel and returns a channel of string messages.
+func (c *RedisClient) Subscribe(ctx context.Context, channel string) (<-chan string, func(), error) {
+	if !c.IsAvailable() {
+		return nil, func() {}, errors.New("redis client not initialized")
+	}
+
+	pubsub := c.client.Subscribe(ctx, channel)
+	ch := make(chan string, 100)
+
+	go func() {
+		defer close(ch)
+		msgChan := pubsub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = pubsub.Close()
+				return
+			case msg, ok := <-msgChan:
+				if !ok {
+					return
+				}
+				var val string
+				if err := json.Unmarshal([]byte(msg.Payload), &val); err == nil {
+					ch <- val
+				} else {
+					ch <- msg.Payload
+				}
+			}
+		}
+	}()
+
+	cleanup := func() {
+		_ = pubsub.Close()
+	}
+
+	return ch, cleanup, nil
 }
 
 // Close gracefully closes the Redis client connection.

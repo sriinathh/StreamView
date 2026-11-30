@@ -25,6 +25,7 @@ type CreateMaterializedViewStmt struct {
 	StreamName  string
 	GroupBy     string
 	Aggregates  []AggregateExpr
+	Window      *models.WindowDefinition
 }
 
 // SelectStmt represents a parsed ad-hoc query against a stream or materialized view.
@@ -61,5 +62,6 @@ func (stmt *CreateMaterializedViewStmt) ToCreateViewRequest(streamID string) mod
 		StreamID:    streamID,
 		GroupBy:     stmt.GroupBy,
 		Aggregates:  aggs,
+		Window:      stmt.Window,
 	}
 }

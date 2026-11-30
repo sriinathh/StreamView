@@ -16,9 +16,10 @@ import (
 
 // Producer publishes events to a partitioned Kafka/Redpanda topic.
 type Producer struct {
-	writer *kafka.Writer
-	topic  string
-	log    *slog.Logger
+	writer  *kafka.Writer
+	topic   string
+	brokers []string
+	log     *slog.Logger
 }
 
 // NewProducer creates a new high-reliability Kafka/Redpanda producer.
@@ -52,10 +53,23 @@ func NewProducer(brokers []string, topic string, writeTimeout time.Duration, log
 
 	log.Info("initialized Kafka/Redpanda producer", "brokers", brokers, "topic", topic)
 	return &Producer{
-		writer: writer,
-		topic:  topic,
-		log:    log,
+		writer:  writer,
+		topic:   topic,
+		brokers: append([]string(nil), brokers...),
+		log:     log,
 	}, nil
+}
+
+func (p *Producer) Ping(ctx context.Context) error {
+	if len(p.brokers) == 0 {
+		return fmt.Errorf("no broker addresses configured")
+	}
+	dialer := &kafka.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", p.brokers[0])
+	if err != nil {
+		return fmt.Errorf("connect to broker %s: %w", p.brokers[0], err)
+	}
+	return conn.Close()
 }
 
 // Publish serializes and writes an event to Redpanda synchronously.

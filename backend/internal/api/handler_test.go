@@ -21,10 +21,15 @@ func setupTestRouter() http.Handler {
 	streamEngine := engine.NewEngine()
 	repo := repository.NewInMemoryStreamRepository()
 	ingestSvc := ingest.NewIngestionService(repo)
+	eventRepo := repository.NewInMemoryEventRepository()
+	ingestSvc.SetEventRepository(eventRepo)
 	streamSvc := services.NewStreamService(repo, ingestSvc, streamEngine)
+	streamSvc.SetEventRepository(eventRepo)
+	streamSvc.SetEventRepository(eventRepo)
 	viewSvc := services.NewViewService(streamEngine, repo, ingestSvc)
 
 	handler := NewHandler("streamview", "0.1.0", streamSvc, viewSvc)
+	handler.SetPlatformService(services.NewPlatformService(repository.NewInMemoryPlatformRepository(), streamSvc))
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return NewRouter(handler, discardLogger)
 }
@@ -70,6 +75,32 @@ func TestStatusEndpoint(t *testing.T) {
 
 	if resp.Service != "streamview" || resp.Status != "ok" || resp.Version != "0.1.0" {
 		t.Errorf("unexpected status response: %+v", resp)
+	}
+}
+
+func TestObservabilityEndpoint(t *testing.T) {
+	router := setupTestRouter()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/observability", nil)
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status code %d, got %d", http.StatusOK, rr.Code)
+	}
+
+	var response ObservabilityResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("failed to decode observability response: %v", err)
+	}
+	if response.Status.Service != "streamview" {
+		t.Errorf("unexpected embedded status: %+v", response.Status)
+	}
+	if response.CollectedAt.IsZero() {
+		t.Error("expected collected_at timestamp")
+	}
+	if response.Metrics == nil {
+		t.Fatal("expected metrics map")
 	}
 }
 
@@ -219,5 +250,206 @@ func TestStreamsAndMaterializedViewsFullLifecycle(t *testing.T) {
 	router.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotFound {
 		t.Errorf("expected 404 for deleted view, got %d", rr.Code)
+	}
+}
+
+func TestStreamEventStatsEndpointReportsAllEvents(t *testing.T) {
+	router := setupTestRouter()
+	body, err := json.Marshal(models.CreateStreamRequest{Name: "metrics-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/streams", bytes.NewReader(body))
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create stream failed: %d (%s)", rr.Code, rr.Body.String())
+	}
+	var stream models.Stream
+	if err := json.Unmarshal(rr.Body.Bytes(), &stream); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 101; i++ {
+		req = httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/streams/"+stream.ID+"/events",
+			strings.NewReader(`{"payload":{"sequence":1}}`),
+		)
+		rr = httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("ingest event %d failed: %d (%s)", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/streams/"+stream.ID+"/metrics", nil)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET stream metrics failed: %d (%s)", rr.Code, rr.Body.String())
+	}
+	var stats models.StreamEventStats
+	if err := json.Unmarshal(rr.Body.Bytes(), &stats); err != nil {
+		t.Fatal(err)
+	}
+	if stats.EventCount != 101 {
+		t.Errorf("expected 101 total events, got %d", stats.EventCount)
+	}
+	if stats.EventsLastMinute != 101 {
+		t.Errorf("expected 101 events in the last minute, got %d", stats.EventsLastMinute)
+	}
+	if stats.LastEventAt == nil {
+		t.Error("expected last_event_at to be set")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/streams/"+stream.ID+"/events", nil)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	var events []models.Event
+	if err := json.Unmarshal(rr.Body.Bytes(), &events); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 100 {
+		t.Errorf("expected event history to remain limited to 100, got %d", len(events))
+	}
+}
+
+func TestDeleteStreamRemovesDependentViews(t *testing.T) {
+	router := setupTestRouter()
+	streamBody, err := json.Marshal(models.CreateStreamRequest{Name: "cascade-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/streams", bytes.NewReader(streamBody))
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create stream failed: %d (%s)", rr.Code, rr.Body.String())
+	}
+	var stream models.Stream
+	if err := json.Unmarshal(rr.Body.Bytes(), &stream); err != nil {
+		t.Fatal(err)
+	}
+
+	viewBody, err := json.Marshal(models.CreateViewRequest{
+		Name:     "cascade-test-view",
+		StreamID: stream.ID,
+		Aggregates: []models.AggregateDefinition{
+			{Function: "count", As: "event_count"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/views", bytes.NewReader(viewBody))
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create view failed: %d (%s)", rr.Code, rr.Body.String())
+	}
+	var view models.View
+	if err := json.Unmarshal(rr.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/streams/"+stream.ID, nil)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("delete stream failed: %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/views/"+view.ID, nil)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected dependent view to be deleted, got status %d", rr.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/streams/"+stream.ID+"/metrics", nil)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected deleted stream metrics to return 404, got status %d", rr.Code)
+	}
+}
+
+func TestFrontendAPIContractsAndAdvancedPlatformRoutes(t *testing.T) {
+	router := setupTestRouter()
+	doRequest := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	streamBody := `{"name":"web-events","fields":[{"name":"user_id","type":"string","required":true}]}`
+	streamResponse := doRequest(http.MethodPost, "/api/v1/streams", streamBody)
+	if streamResponse.Code != http.StatusCreated {
+		t.Fatalf("create stream: expected 201, got %d: %s", streamResponse.Code, streamResponse.Body.String())
+	}
+	var stream models.Stream
+	if err := json.Unmarshal(streamResponse.Body.Bytes(), &stream); err != nil {
+		t.Fatal(err)
+	}
+
+	ingestResponse := doRequest(http.MethodPost, "/api/v1/streams/"+stream.ID+"/events", `{"payload":{"user_id":"alice"}}`)
+	if ingestResponse.Code != http.StatusAccepted {
+		t.Fatalf("wrapped event ingestion: expected 202, got %d: %s", ingestResponse.Code, ingestResponse.Body.String())
+	}
+	eventsResponse := doRequest(http.MethodGet, "/api/v1/streams/"+stream.ID+"/events", "")
+	var events []models.Event
+	if err := json.Unmarshal(eventsResponse.Body.Bytes(), &events); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || string(events[0].Payload) != `{"user_id":"alice"}` {
+		t.Fatalf("expected unwrapped event payload, got %+v", events)
+	}
+
+	rejected := doRequest(http.MethodPost, "/api/v1/streams/"+stream.ID+"/events", `{"payload":{"other":"value"}}`)
+	if rejected.Code != http.StatusBadRequest {
+		t.Fatalf("invalid event: expected 400, got %d", rejected.Code)
+	}
+	dlqResponse := doRequest(http.MethodGet, "/api/v1/dlq", "")
+	var deadLetters []models.DeadLetterEvent
+	if err := json.Unmarshal(dlqResponse.Body.Bytes(), &deadLetters); err != nil {
+		t.Fatal(err)
+	}
+	if len(deadLetters) != 1 || deadLetters[0].Category != "schema_validation" {
+		t.Fatalf("expected one schema-validation DLQ event, got %+v", deadLetters)
+	}
+	retryResponse := doRequest(http.MethodPost, "/api/v1/dlq/retry", `{"id":"`+deadLetters[0].ID+`"}`)
+	if retryResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("retry of still-invalid event: expected 422, got %d: %s", retryResponse.Code, retryResponse.Body.String())
+	}
+	dlqAfterRetry := doRequest(http.MethodGet, "/api/v1/dlq", "")
+	if err := json.Unmarshal(dlqAfterRetry.Body.Bytes(), &deadLetters); err != nil {
+		t.Fatal(err)
+	}
+	if len(deadLetters) != 1 || deadLetters[0].Attempts != 1 || deadLetters[0].Status != "failed" {
+		t.Fatalf("expected retry attempt to be persisted, got %+v", deadLetters)
+	}
+
+	schemaResponse := doRequest(http.MethodPost, "/api/v1/schemas", `{"name":"web-event","definition":{"type":"object","required":["user_id"],"properties":{"user_id":{"type":"string"}}}}`)
+	if schemaResponse.Code != http.StatusCreated {
+		t.Fatalf("register schema: expected 201, got %d: %s", schemaResponse.Code, schemaResponse.Body.String())
+	}
+	validation := doRequest(http.MethodPost, "/api/v1/schemas/web-event/validate", `{"payload":{"user_id":42}}`)
+	if validation.Code != http.StatusOK || !strings.Contains(validation.Body.String(), `"valid":false`) {
+		t.Fatalf("expected schema validation failure response, got %d: %s", validation.Code, validation.Body.String())
+	}
+
+	pipelineCheck := doRequest(http.MethodPost, "/api/v1/pipelines/validate", `{"nodes":[{"id":"source","label":"Event Source"},{"id":"sink","label":"Materialized View"}]}`)
+	if pipelineCheck.Code != http.StatusOK || !strings.Contains(pipelineCheck.Body.String(), `"valid":true`) {
+		t.Fatalf("expected valid pipeline response, got %d: %s", pipelineCheck.Code, pipelineCheck.Body.String())
+	}
+	pipelineSave := doRequest(http.MethodPost, "/api/v1/pipelines", `{"id":"default","nodes":[{"id":"source","label":"Event Source"},{"id":"sink","label":"Materialized View"}]}`)
+	if pipelineSave.Code != http.StatusOK {
+		t.Fatalf("save pipeline: expected 200, got %d: %s", pipelineSave.Code, pipelineSave.Body.String())
+	}
+
+	replay := doRequest(http.MethodPost, "/api/v1/replay", `{"stream_id":"`+stream.ID+`","from_offset":0,"to_offset":-1,"speed":"2x"}`)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("start replay: expected 202, got %d: %s", replay.Code, replay.Body.String())
 	}
 }

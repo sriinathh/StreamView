@@ -15,6 +15,7 @@ type StreamField struct {
 // Stream represents an incoming or ingested event stream definition.
 type Stream struct {
 	ID          string            `json:"id"`
+	WorkspaceID string            `json:"-"`
 	Name        string            `json:"name"`
 	Description string            `json:"description,omitempty"`
 	Source      string            `json:"source,omitempty"`
@@ -39,13 +40,22 @@ type Event struct {
 	ID             string          `json:"id"`
 	StreamID       string          `json:"stream_id"`
 	Payload        json.RawMessage `json:"payload"`
-	IngestedAt     time.Time       `json:"ingested_at"`
+	EventTime      time.Time       `json:"event_time"`  // Event occurrence time (UTC)
+	IngestedAt     time.Time       `json:"ingested_at"` // Server reception time (UTC)
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+}
+
+type StreamEventStats struct {
+	StreamID         string     `json:"stream_id"`
+	EventCount       int64      `json:"event_count"`
+	EventsLastMinute int64      `json:"events_last_minute"`
+	LastEventAt      *time.Time `json:"last_event_at"`
 }
 
 // IngestEventRequest represents the request body to ingest an event.
 type IngestEventRequest struct {
 	Payload        json.RawMessage `json:"payload"`
+	EventTime      *time.Time      `json:"event_time,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
 
@@ -53,6 +63,7 @@ type IngestEventRequest struct {
 type IngestEventResponse struct {
 	EventID    string    `json:"event_id"`
 	StreamID   string    `json:"stream_id"`
+	EventTime  time.Time `json:"event_time"`
 	IngestedAt time.Time `json:"ingested_at"`
 	Status     string    `json:"status"`
 }
@@ -67,11 +78,13 @@ type AggregateDefinition struct {
 // View represents a materialized view definition and its runtime status.
 type View struct {
 	ID              string                `json:"id"`
+	WorkspaceID     string                `json:"-"`
 	Name            string                `json:"name"`
 	Description     string                `json:"description,omitempty"`
 	StreamID        string                `json:"stream_id"`
 	GroupBy         string                `json:"group_by,omitempty"` // field to group by; if empty, global aggregation
 	Aggregates      []AggregateDefinition `json:"aggregates"`
+	Window          *WindowDefinition     `json:"window,omitempty"` // nil for lifetime views, defined for windowed views
 	CreatedAt       time.Time             `json:"created_at"`
 	UpdatedAt       time.Time             `json:"updated_at"`
 	Status          string                `json:"status"` // e.g. "active", "building", "paused"
@@ -85,6 +98,7 @@ type CreateViewRequest struct {
 	StreamID    string                `json:"stream_id"`
 	GroupBy     string                `json:"group_by,omitempty"`
 	Aggregates  []AggregateDefinition `json:"aggregates"`
+	Window      *WindowDefinition     `json:"window,omitempty"`
 }
 
 // ViewDataResponse represents the live materialized view table data.
@@ -116,11 +130,15 @@ type AccumulatorSnapshot struct {
 	HasVal bool    `json:"has_val"`
 }
 
-// PersistedRowState holds the aggregate accumulators for a specific group key.
+// PersistedRowState holds the aggregate accumulators for a specific group key or windowed bucket.
 type PersistedRowState struct {
 	GroupKey     string                         `json:"group_key"`
 	GroupVal     any                            `json:"group_val"`
+	WindowStart  *time.Time                     `json:"window_start,omitempty"`
+	WindowEnd    *time.Time                     `json:"window_end,omitempty"`
+	WindowKey    string                         `json:"window_key,omitempty"`
 	Accumulators map[string]AccumulatorSnapshot `json:"accumulators"`
+	Deltas       map[string]AccumulatorSnapshot `json:"deltas,omitempty"`
 }
 
 // ProcessedEvent represents a deduplication record stored in PostgreSQL.
@@ -139,4 +157,3 @@ type ViewAggregateUpdate struct {
 	EventsProcessed int64               `json:"events_processed"`
 	States          []PersistedRowState `json:"states"`
 }
-

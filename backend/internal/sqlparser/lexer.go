@@ -30,6 +30,15 @@ const (
 	TokenLimit
 	TokenDrop
 
+	// Window Keywords
+	TokenTumbling
+	TokenSliding
+	TokenWindow
+	TokenSlide
+	TokenSecond
+	TokenMinute
+	TokenHour
+
 	// Punctuations
 	TokenAsterisk // *
 	TokenComma    // ,
@@ -59,6 +68,16 @@ var keywords = map[string]TokenType{
 	"WHERE":        TokenWhere,
 	"LIMIT":        TokenLimit,
 	"DROP":         TokenDrop,
+	"TUMBLING":     TokenTumbling,
+	"SLIDING":      TokenSliding,
+	"WINDOW":       TokenWindow,
+	"SLIDE":        TokenSlide,
+	"SECOND":       TokenSecond,
+	"SECONDS":      TokenSecond,
+	"MINUTE":       TokenMinute,
+	"MINUTES":      TokenMinute,
+	"HOUR":         TokenHour,
+	"HOURS":        TokenHour,
 }
 
 // Lexer breaks a raw SQL query string into a stream of tokens.

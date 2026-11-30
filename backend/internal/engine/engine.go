@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/sriinathh/streamview/internal/materializedview"
 	"github.com/sriinathh/streamview/internal/models"
@@ -17,19 +18,31 @@ var (
 
 // Engine manages live materialized views and incremental stream processing.
 type Engine struct {
-	mu          sync.RWMutex
-	views       map[string]*materializedview.ViewState // viewID -> ViewState
-	viewsByName map[string]string                      // viewName -> viewID
-	streamViews map[string][]string                    // streamID -> []viewID
+	mu           sync.RWMutex
+	views        map[string]*materializedview.ViewState // viewID -> ViewState
+	viewsByName  map[string]string                      // viewName -> viewID
+	streamViews  map[string][]string                    // streamID -> []viewID
+	watermarkMgr *WatermarkManager                      // stream event-time watermark tracker
 }
 
 // NewEngine initializes the streaming materialized view engine.
 func NewEngine() *Engine {
 	return &Engine{
-		views:       make(map[string]*materializedview.ViewState),
-		viewsByName: make(map[string]string),
-		streamViews: make(map[string][]string),
+		views:        make(map[string]*materializedview.ViewState),
+		viewsByName:  make(map[string]string),
+		streamViews:  make(map[string][]string),
+		watermarkMgr: NewWatermarkManager(5*time.Second, nil),
 	}
+}
+
+// WatermarkManager returns the engine's watermark manager.
+func (e *Engine) WatermarkManager() *WatermarkManager {
+	return e.watermarkMgr
+}
+
+// SetWatermarkManager sets the watermark manager for the engine.
+func (e *Engine) SetWatermarkManager(wm *WatermarkManager) {
+	e.watermarkMgr = wm
 }
 
 // RegisterView initializes a new materialized view state, replays historical events, and registers it for live events.
@@ -37,11 +50,17 @@ func (e *Engine) RegisterView(ctx context.Context, view *models.View, historyEve
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if _, exists := e.viewsByName[view.Name]; exists {
+	nameKey := viewNameKey(view.WorkspaceID, view.Name)
+	if _, exists := e.viewsByName[nameKey]; exists {
 		return nil, fmt.Errorf("%w: %s", ErrViewAlreadyExists, view.Name)
 	}
 
 	state := materializedview.NewViewState(view)
+	if e.watermarkMgr != nil {
+		if wm := e.watermarkMgr.GetWatermark(view.StreamID); !wm.IsZero() {
+			state.SetWatermark(wm)
+		}
+	}
 
 	// Backfill / bootstrap view state from existing buffered events
 	for _, evt := range historyEvents {
@@ -49,7 +68,7 @@ func (e *Engine) RegisterView(ctx context.Context, view *models.View, historyEve
 	}
 
 	e.views[view.ID] = state
-	e.viewsByName[view.Name] = view.ID
+	e.viewsByName[nameKey] = view.ID
 	e.streamViews[view.StreamID] = append(e.streamViews[view.StreamID], view.ID)
 
 	return state, nil
@@ -60,15 +79,21 @@ func (e *Engine) RegisterRestoredView(ctx context.Context, view *models.View, st
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if _, exists := e.viewsByName[view.Name]; exists {
+	nameKey := viewNameKey(view.WorkspaceID, view.Name)
+	if _, exists := e.viewsByName[nameKey]; exists {
 		return nil, fmt.Errorf("%w: %s", ErrViewAlreadyExists, view.Name)
 	}
 
 	state := materializedview.NewViewState(view)
+	if e.watermarkMgr != nil {
+		if wm := e.watermarkMgr.GetWatermark(view.StreamID); !wm.IsZero() {
+			state.SetWatermark(wm)
+		}
+	}
 	state.RestoreAccumulatorStates(states)
 
 	e.views[view.ID] = state
-	e.viewsByName[view.Name] = view.ID
+	e.viewsByName[nameKey] = view.ID
 	e.streamViews[view.StreamID] = append(e.streamViews[view.StreamID], view.ID)
 
 	return state, nil
@@ -76,6 +101,17 @@ func (e *Engine) RegisterRestoredView(ctx context.Context, view *models.View, st
 
 // ProcessEvent dispatches an ingested event to all subscribed materialized views in real time.
 func (e *Engine) ProcessEvent(event *models.Event) {
+	if e.watermarkMgr != nil && !event.EventTime.IsZero() {
+		wm, _ := e.watermarkMgr.ObserveEvent(event.StreamID, event.EventTime)
+		e.mu.RLock()
+		for _, vid := range e.streamViews[event.StreamID] {
+			if st, ok := e.views[vid]; ok {
+				st.SetWatermark(wm)
+			}
+		}
+		e.mu.RUnlock()
+	}
+
 	e.mu.RLock()
 	viewIDs := append([]string(nil), e.streamViews[event.StreamID]...)
 	e.mu.RUnlock()
@@ -94,6 +130,17 @@ func (e *Engine) ProcessEvent(event *models.Event) {
 // It returns a slice of ViewAggregateUpdate to persist in PostgreSQL, commitInMem (to call after DB commit),
 // and rollbackInMem (to call if DB transaction fails or aborts).
 func (e *Engine) PreviewProcessEvent(event *models.Event) ([]models.ViewAggregateUpdate, func(), func(), error) {
+	if e.watermarkMgr != nil && !event.EventTime.IsZero() {
+		wm, _ := e.watermarkMgr.ObserveEvent(event.StreamID, event.EventTime)
+		e.mu.RLock()
+		for _, vid := range e.streamViews[event.StreamID] {
+			if st, ok := e.views[vid]; ok {
+				st.SetWatermark(wm)
+			}
+		}
+		e.mu.RUnlock()
+	}
+
 	e.mu.RLock()
 	viewIDs := append([]string(nil), e.streamViews[event.StreamID]...)
 	e.mu.RUnlock()
@@ -110,7 +157,7 @@ func (e *Engine) PreviewProcessEvent(event *models.Event) ([]models.ViewAggregat
 			continue
 		}
 
-		persistedRow, newEventsProcessed, commit, rollback, err := state.PreviewProcessEvent(event)
+		persistedRows, newEventsProcessed, commit, rollback, err := state.PreviewProcessEvent(event)
 		if err != nil {
 			// Roll back any previously acquired locks
 			for _, fn := range rollbackFuncs {
@@ -119,11 +166,13 @@ func (e *Engine) PreviewProcessEvent(event *models.Event) ([]models.ViewAggregat
 			return nil, nil, nil, err
 		}
 
-		updates = append(updates, models.ViewAggregateUpdate{
-			ViewID:          vid,
-			EventsProcessed: newEventsProcessed,
-			States:          []models.PersistedRowState{persistedRow},
-		})
+		if len(persistedRows) > 0 {
+			updates = append(updates, models.ViewAggregateUpdate{
+				ViewID:          vid,
+				EventsProcessed: newEventsProcessed,
+				States:          persistedRows,
+			})
+		}
 		commitFuncs = append(commitFuncs, commit)
 		rollbackFuncs = append(rollbackFuncs, rollback)
 	}
@@ -143,13 +192,32 @@ func (e *Engine) PreviewProcessEvent(event *models.Event) ([]models.ViewAggregat
 	return updates, commitInMem, rollbackInMem, nil
 }
 
-
 // GetViewState returns the ViewState for a given view ID.
 func (e *Engine) GetViewState(viewID string) (*materializedview.ViewState, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	state, ok := e.views[viewID]
+	if !ok {
+		return nil, ErrViewNotFound
+	}
+	return state, nil
+}
+
+// GetViewStateByName returns the ViewState for a given view name.
+func (e *Engine) GetViewStateByName(name string) (*materializedview.ViewState, error) {
+	return e.GetViewStateByWorkspaceAndName("", name)
+}
+
+func (e *Engine) GetViewStateByWorkspaceAndName(workspaceID, name string) (*materializedview.ViewState, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	id, ok := e.viewsByName[viewNameKey(workspaceID, name)]
+	if !ok {
+		return nil, ErrViewNotFound
+	}
+	state, ok := e.views[id]
 	if !ok {
 		return nil, ErrViewNotFound
 	}
@@ -180,7 +248,7 @@ func (e *Engine) DeleteView(viewID string) error {
 	}
 
 	v := state.GetView()
-	delete(e.viewsByName, v.Name)
+	delete(e.viewsByName, viewNameKey(v.WorkspaceID, v.Name))
 	delete(e.views, viewID)
 
 	// Remove from stream subscription map
@@ -193,6 +261,10 @@ func (e *Engine) DeleteView(viewID string) error {
 	}
 
 	return nil
+}
+
+func viewNameKey(workspaceID, name string) string {
+	return workspaceID + "\x00" + name
 }
 
 // CountViews returns the total number of registered views.

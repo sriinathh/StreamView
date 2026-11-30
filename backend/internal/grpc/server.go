@@ -8,12 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"time"
 
 	pb "github.com/sriinathh/streamview/api/proto/v1"
 	"github.com/sriinathh/streamview/internal/models"
 	"github.com/sriinathh/streamview/internal/repository"
 	"github.com/sriinathh/streamview/internal/services"
+	"github.com/sriinathh/streamview/internal/tenant"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -32,6 +34,11 @@ type Server struct {
 	grpcServer    *grpc.Server
 	dbPing        func(ctx context.Context) error
 	redisPing     func(ctx context.Context) error
+	authenticator Authenticator
+}
+
+type Authenticator interface {
+	Authenticate(context.Context, string) (tenant.Identity, error)
 }
 
 // NewServer initializes a new gRPC Server instance.
@@ -54,12 +61,65 @@ func NewServer(
 	}
 
 	opts := []grpc.ServerOption{
-		grpc.UnaryInterceptor(s.unaryLoggingInterceptor),
+		grpc.ChainUnaryInterceptor(s.unaryLoggingInterceptor, s.unaryAuthInterceptor),
+		grpc.StreamInterceptor(s.streamAuthInterceptor),
 	}
 	s.grpcServer = grpc.NewServer(opts...)
 	pb.RegisterStreamViewServiceServer(s.grpcServer, s)
 
 	return s
+}
+
+func (s *Server) SetAuthenticator(authenticator Authenticator) {
+	s.authenticator = authenticator
+}
+
+func (s *Server) unaryAuthInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if s.authenticator == nil || info.FullMethod == "/streamview.v1.StreamViewService/HealthCheck" {
+		return handler(ctx, req)
+	}
+	identity, err := s.authenticateMetadata(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Unauthenticated, "authentication required")
+	}
+	return handler(tenant.WithIdentity(ctx, identity), req)
+}
+
+func (s *Server) streamAuthInterceptor(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	if s.authenticator == nil {
+		return handler(srv, stream)
+	}
+	identity, err := s.authenticateMetadata(stream.Context())
+	if err != nil {
+		return status.Error(codes.Unauthenticated, "authentication required")
+	}
+	return handler(srv, &authenticatedServerStream{
+		ServerStream: stream,
+		ctx:          tenant.WithIdentity(stream.Context(), identity),
+	})
+}
+
+func (s *Server) authenticateMetadata(ctx context.Context) (tenant.Identity, error) {
+	values, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return tenant.Identity{}, status.Error(codes.Unauthenticated, "missing authorization metadata")
+	}
+	for _, value := range values.Get("authorization") {
+		parts := strings.SplitN(value, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			return s.authenticator.Authenticate(ctx, strings.TrimSpace(parts[1]))
+		}
+	}
+	return tenant.Identity{}, status.Error(codes.Unauthenticated, "missing bearer token")
+}
+
+type authenticatedServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *authenticatedServerStream) Context() context.Context {
+	return s.ctx
 }
 
 // Start begins listening and serving on the specified TCP address (e.g. ":50051").

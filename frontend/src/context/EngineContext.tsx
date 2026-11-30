@@ -1,9 +1,10 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { StreamViewAPI, parseApiError } from '../services/api';
-import type { BackendConnectionState } from '../types/api';
+import type { BackendConnectionState, ObservabilityResponse } from '../types/api';
 
 interface EngineContextType {
   state: BackendConnectionState;
+  observability: ObservabilityResponse | null;
   refreshStatus: () => Promise<void>;
 }
 
@@ -18,19 +19,23 @@ export const EngineProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     statusData: null,
     lastChecked: null,
   });
+  const [observability, setObservability] = useState<ObservabilityResponse | null>(null);
 
   const refreshStatus = useCallback(async () => {
     setState((prev) => ({ ...prev, isChecking: true }));
     try {
-      const { data, latencyMs } = await StreamViewAPI.getStatus();
+      const start = performance.now();
+      const data = await StreamViewAPI.getObservability();
+      const latencyMs = Math.round(performance.now() - start);
       setState({
         isConnected: true,
         isChecking: false,
         latencyMs,
         error: null,
-        statusData: data,
+        statusData: data.status,
         lastChecked: new Date(),
       });
+      setObservability(data);
     } catch (err) {
       const errMsg = parseApiError(err);
       setState({
@@ -41,18 +46,32 @@ export const EngineProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         statusData: null,
         lastChecked: new Date(),
       });
+      setObservability(null);
     }
   }, []);
 
   useEffect(() => {
     refreshStatus();
-    // Periodically poll backend status every 15 seconds
-    const interval = setInterval(refreshStatus, 15000);
-    return () => clearInterval(interval);
+    const refreshPreference = () => {
+      if (localStorage.getItem('streamview_auto_refresh') === 'false') {
+        return undefined;
+      }
+      return window.setInterval(refreshStatus, 5000);
+    };
+    let interval = refreshPreference();
+    const handlePreferenceChange = () => {
+      if (interval) window.clearInterval(interval);
+      interval = refreshPreference();
+    };
+    window.addEventListener('streamview-preferences-changed', handlePreferenceChange);
+    return () => {
+      if (interval) window.clearInterval(interval);
+      window.removeEventListener('streamview-preferences-changed', handlePreferenceChange);
+    };
   }, [refreshStatus]);
 
   return (
-    <EngineContext.Provider value={{ state, refreshStatus }}>
+    <EngineContext.Provider value={{ state, observability, refreshStatus }}>
       {children}
     </EngineContext.Provider>
   );

@@ -113,6 +113,119 @@ services:
       retries: 5
       start_period: 10s
 
+  streamview-api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: streamview-api
+    restart: unless-stopped
+    environment:
+      STREAMVIEW_MODE: "api"
+      POSTGRES_HOST: streamview-postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: "${POSTGRES_USER:-streamview_user}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      POSTGRES_DB: "${POSTGRES_DB:-streamview_dev}"
+      REDIS_HOST: streamview-redis
+      REDIS_PORT: 6379
+      REDIS_URL: redis://streamview-redis:6379/0
+      KAFKA_BROKERS: streamview-redpanda:29092
+      KAFKA_TOPIC: "${KAFKA_TOPIC:-streamview.events}"
+      KAFKA_GROUP_ID: "${KAFKA_GROUP_ID:-streamview-engine-group}"
+      BROKER_ENABLED: "true"
+      SERVER_PORT: 8080
+      GRPC_PORT: 50051
+      APP_ENV: "${APP_ENV:-development}"
+      SAAS_ENABLED: "${SAAS_ENABLED:-false}"
+      PUBLIC_APP_URL: "${PUBLIC_APP_URL:-http://localhost:5173}"
+      EMAIL_PROVIDER: "${EMAIL_PROVIDER:-resend}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      EMAIL_FROM: "${EMAIL_FROM:-}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:5173}"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+    networks:
+      - streamview-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    profiles: ["cluster", "all"]
+
+  streamview-worker-1:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: streamview-worker-1
+    restart: unless-stopped
+    environment:
+      STREAMVIEW_MODE: "worker"
+      WORKER_ID: "worker-1"
+      WORKER_HEALTH_PORT: 8081
+      POSTGRES_HOST: streamview-postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: "${POSTGRES_USER:-streamview_user}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      POSTGRES_DB: "${POSTGRES_DB:-streamview_dev}"
+      REDIS_HOST: streamview-redis
+      REDIS_PORT: 6379
+      REDIS_URL: redis://streamview-redis:6379/0
+      KAFKA_BROKERS: streamview-redpanda:29092
+      KAFKA_TOPIC: "${KAFKA_TOPIC:-streamview.events}"
+      KAFKA_GROUP_ID: "${KAFKA_GROUP_ID:-streamview-engine-group}"
+      BROKER_ENABLED: "true"
+    ports:
+      - "127.0.0.1:8081:8081"
+    networks:
+      - streamview-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    profiles: ["cluster", "all"]
+
+  streamview-worker-2:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: streamview-worker-2
+    restart: unless-stopped
+    environment:
+      STREAMVIEW_MODE: "worker"
+      WORKER_ID: "worker-2"
+      WORKER_HEALTH_PORT: 8082
+      POSTGRES_HOST: streamview-postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: "${POSTGRES_USER:-streamview_user}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      POSTGRES_DB: "${POSTGRES_DB:-streamview_dev}"
+      REDIS_HOST: streamview-redis
+      REDIS_PORT: 6379
+      REDIS_URL: redis://streamview-redis:6379/0
+      KAFKA_BROKERS: streamview-redpanda:29092
+      KAFKA_TOPIC: "${KAFKA_TOPIC:-streamview.events}"
+      KAFKA_GROUP_ID: "${KAFKA_GROUP_ID:-streamview-engine-group}"
+      BROKER_ENABLED: "true"
+    ports:
+      - "127.0.0.1:8082:8082"
+    networks:
+      - streamview-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    profiles: ["cluster", "all"]
+
 volumes:
   postgres_data:
     name: streamview_postgres_data

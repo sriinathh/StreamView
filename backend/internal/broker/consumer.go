@@ -22,14 +22,20 @@ import (
 // executes transactional deduplication with PostgreSQL, updates in-memory views,
 // and manually commits broker offsets.
 type ConsumerGroupWorker struct {
-	reader   *kafka.Reader
-	engine   *engine.Engine
-	viewRepo repository.ViewRepository
-	cache    *cache.RedisClient
-	log      *slog.Logger
-	stopOnce sync.Once
-	stopChan chan struct{}
-	doneChan chan struct{}
+	reader             *kafka.Reader
+	engine             *engine.Engine
+	viewRepo           repository.ViewRepository
+	cache              *cache.RedisClient
+	log                *slog.Logger
+	workerID           string
+	topic              string
+	groupID            string
+	isConsuming        bool
+	assignedPartitions map[int]struct{}
+	mu                 sync.RWMutex
+	stopOnce           sync.Once
+	stopChan           chan struct{}
+	doneChan           chan struct{}
 }
 
 // NewConsumerGroupWorker creates a new worker using explicit manual offset commits.
@@ -37,6 +43,20 @@ func NewConsumerGroupWorker(
 	brokers []string,
 	topic string,
 	groupID string,
+	eng *engine.Engine,
+	viewRepo repository.ViewRepository,
+	cache *cache.RedisClient,
+	log *slog.Logger,
+) (*ConsumerGroupWorker, error) {
+	return NewConsumerGroupWorkerWithID(brokers, topic, groupID, "worker-1", eng, viewRepo, cache, log)
+}
+
+// NewConsumerGroupWorkerWithID creates a new worker with an explicit unique worker instance ID.
+func NewConsumerGroupWorkerWithID(
+	brokers []string,
+	topic string,
+	groupID string,
+	workerID string,
 	eng *engine.Engine,
 	viewRepo repository.ViewRepository,
 	cache *cache.RedisClient,
@@ -50,6 +70,9 @@ func NewConsumerGroupWorker(
 	}
 	if groupID == "" {
 		return nil, fmt.Errorf("consumer group ID cannot be empty")
+	}
+	if workerID == "" {
+		workerID = "worker-1"
 	}
 	if log == nil {
 		log = slog.Default()
@@ -66,17 +89,66 @@ func NewConsumerGroupWorker(
 		StartOffset:    kafka.FirstOffset,
 	})
 
-	log.Info("initialized Kafka/Redpanda consumer group worker", "brokers", brokers, "topic", topic, "group_id", groupID)
+	log.Info("initialized Kafka/Redpanda consumer group worker",
+		"worker_id", workerID,
+		"brokers", brokers,
+		"topic", topic,
+		"group_id", groupID,
+	)
 
 	return &ConsumerGroupWorker{
-		reader:   reader,
-		engine:   eng,
-		viewRepo: viewRepo,
-		cache:    cache,
-		log:      log,
-		stopChan: make(chan struct{}),
-		doneChan: make(chan struct{}),
+		reader:             reader,
+		engine:             eng,
+		viewRepo:           viewRepo,
+		cache:              cache,
+		log:                log,
+		workerID:           workerID,
+		topic:              topic,
+		groupID:            groupID,
+		assignedPartitions: make(map[int]struct{}),
+		stopChan:           make(chan struct{}),
+		doneChan:           make(chan struct{}),
 	}, nil
+}
+
+// SetWorkerID assigns a unique identifier to the worker instance.
+func (c *ConsumerGroupWorker) SetWorkerID(id string) *ConsumerGroupWorker {
+	if id != "" {
+		c.mu.Lock()
+		c.workerID = id
+		c.mu.Unlock()
+	}
+	return c
+}
+
+// WorkerID returns the unique instance identifier of this worker.
+func (c *ConsumerGroupWorker) WorkerID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.workerID
+}
+
+// IsConsuming returns whether the worker is actively running its consumption loop.
+func (c *ConsumerGroupWorker) IsConsuming() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isConsuming
+}
+
+// AssignedPartitions returns the list of partitions observed as assigned to this worker.
+func (c *ConsumerGroupWorker) AssignedPartitions() []int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	partitions := make([]int, 0, len(c.assignedPartitions))
+	for p := range c.assignedPartitions {
+		partitions = append(partitions, p)
+	}
+	return partitions
+}
+
+// Stats returns the underlying Kafka reader statistics.
+func (c *ConsumerGroupWorker) Stats() kafka.ReaderStats {
+	return c.reader.Stats()
 }
 
 // Start begins the event processing consumption loop in a background goroutine.
@@ -86,19 +158,53 @@ func (c *ConsumerGroupWorker) Start(ctx context.Context) {
 
 func (c *ConsumerGroupWorker) runLoop(ctx context.Context) {
 	defer close(c.doneChan)
+	c.mu.Lock()
+	c.isConsuming = true
+	c.mu.Unlock()
+
 	metrics.Get().ActiveWorkers.Inc()
-	defer metrics.Get().ActiveWorkers.Dec()
-	c.log.Info("starting consumer group processing loop")
+	metrics.Get().SetWorkerInstance(c.workerID, "worker", true)
+	defer func() {
+		c.mu.Lock()
+		c.isConsuming = false
+		c.mu.Unlock()
+		metrics.Get().ActiveWorkers.Dec()
+		metrics.Get().SetWorkerInstance(c.workerID, "worker", false)
+	}()
+
+	c.log.Info("starting consumer group processing loop",
+		"worker_id", c.workerID,
+		"group_id", c.groupID,
+		"topic", c.topic,
+	)
+
+	var lastRebalances int64
 
 	for {
 		select {
 		case <-c.stopChan:
-			c.log.Info("stopping consumer group loop via stopChan")
+			c.log.Info("stopping consumer group loop via stopChan", "worker_id", c.workerID)
 			return
 		case <-ctx.Done():
-			c.log.Info("stopping consumer group loop via context cancellation")
+			c.log.Info("stopping consumer group loop via context cancellation", "worker_id", c.workerID)
 			return
 		default:
+		}
+
+		// Check reader stats for lag, partition assignment, and rebalances
+		stats := c.reader.Stats()
+		metrics.Get().BrokerConsumerLag.Set(float64(stats.Lag))
+		if stats.Rebalances > lastRebalances {
+			metrics.Get().ObserveRebalance(c.groupID, "success", 100*time.Millisecond)
+			lastRebalances = stats.Rebalances
+			c.mu.Lock()
+			c.assignedPartitions = make(map[int]struct{})
+			c.mu.Unlock()
+			c.log.Info("consumer group partition rebalance observed",
+				"worker_id", c.workerID,
+				"group_id", c.groupID,
+				"total_rebalances", stats.Rebalances,
+			)
 		}
 
 		// 1. Fetch message without auto-committing
@@ -113,13 +219,18 @@ func (c *ConsumerGroupWorker) runLoop(ctx context.Context) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
-			c.log.Warn("broker fetch error", "error", err)
+			c.log.Warn("broker fetch error", "worker_id", c.workerID, "error", err)
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
 
+		c.mu.Lock()
+		c.assignedPartitions[msg.Partition] = struct{}{}
+		numParts := len(c.assignedPartitions)
+		c.mu.Unlock()
+		metrics.Get().SetWorkerAssignedPartitions(c.workerID, numParts)
+
 		metrics.Get().BrokerMessagesConsumedTotal.Inc()
-		metrics.Get().BrokerConsumerLag.Set(float64(c.reader.Stats().Lag))
 
 		// 2. Process message safely with bounded retries and transactional deduplication
 		c.processMessageWithRetry(ctx, msg)
@@ -305,15 +416,18 @@ func (c *ConsumerGroupWorker) processMessageWithRetry(ctx context.Context, msg k
 
 // Stop gracefully signals the worker to finish and closes the underlying Kafka reader.
 func (c *ConsumerGroupWorker) Stop() error {
+	shutdownStart := time.Now()
 	var closeErr error
 	c.stopOnce.Do(func() {
+		c.log.Info("shutting down consumer group worker", "worker_id", c.workerID)
 		close(c.stopChan)
 		closeErr = c.reader.Close()
 		select {
 		case <-c.doneChan:
 		case <-time.After(5 * time.Second):
-			c.log.Warn("timed out waiting for consumer group worker loop to exit")
+			c.log.Warn("timed out waiting for consumer group worker loop to exit", "worker_id", c.workerID)
 		}
+		metrics.Get().ObserveWorkerShutdown(time.Since(shutdownStart))
 	})
 	return closeErr
 }

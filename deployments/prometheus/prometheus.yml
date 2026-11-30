@@ -7,7 +7,31 @@ scrape_configs:
   - job_name: "streamview-backend"
     metrics_path: "/metrics"
     static_configs:
-      - targets: ["host.docker.internal:8080"]
+      - targets: ["streamview-api:8080"]
         labels:
-          service: "streamview"
+          service: "streamview-api"
           env: "development"
+          node_type: "api"
+
+  - job_name: "streamview-workers"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["streamview-worker-1:8081"]
+        labels:
+          service: "streamview-worker"
+          worker_id: "worker-1"
+          node_type: "worker"
+      - targets: ["streamview-worker-2:8082"]
+        labels:
+          service: "streamview-worker"
+          worker_id: "worker-2"
+          node_type: "worker"
+
+  - job_name: "redpanda"
+    metrics_path: "/public_metrics"
+    static_configs:
+      - targets: ["streamview-redpanda:9644"]
+        labels:
+          service: "redpanda"
+          node_type: "broker"
+

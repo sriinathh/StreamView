@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +38,18 @@ type StatusResponse struct {
 	ActiveViews   int       `json:"active_views"`
 	Database      string    `json:"database,omitempty"`
 	Redis         string    `json:"redis,omitempty"`
+	Broker        string    `json:"broker,omitempty"`
+	Mode          string    `json:"mode,omitempty"`
+	WorkerID      string    `json:"worker_id,omitempty"`
+}
+
+type ObservabilityResponse struct {
+	Status      StatusResponse                   `json:"status"`
+	Metrics     map[string]metrics.SnapshotValue `json:"metrics"`
+	MemoryBytes uint64                           `json:"memory_bytes"`
+	Goroutines  int                              `json:"goroutines"`
+	CPUSeconds  float64                          `json:"cpu_seconds"`
+	CollectedAt time.Time                        `json:"collected_at"`
 }
 
 type ErrorResponse struct {
@@ -48,14 +62,23 @@ type Pinger interface {
 }
 
 type APIHandler struct {
-	serviceName   string
-	version       string
-	startTime     time.Time
-	streamService *services.StreamService
-	viewService   *services.ViewService
-	dbPinger      func(ctx context.Context) error
-	redisPinger   func(ctx context.Context) error
-	sqlCompiler   SQLCompiler
+	serviceName     string
+	version         string
+	mode            string
+	workerID        string
+	startTime       time.Time
+	streamService   *services.StreamService
+	viewService     *services.ViewService
+	platformService *services.PlatformService
+	dbPinger        func(ctx context.Context) error
+	redisPinger     func(ctx context.Context) error
+	brokerPinger    func(ctx context.Context) error
+	sqlCompiler     SQLCompiler
+	quotaChecker    func(r *http.Request, resource string) error
+}
+
+func (h *APIHandler) SetQuotaChecker(fn func(r *http.Request, resource string) error) {
+	h.quotaChecker = fn
 }
 
 // SQLCompiler defines interface for compiling and executing SQL queries.
@@ -79,10 +102,24 @@ func (h *APIHandler) SetSQLCompiler(compiler SQLCompiler) {
 	h.sqlCompiler = compiler
 }
 
+func (h *APIHandler) SetPlatformService(service *services.PlatformService) {
+	h.platformService = service
+}
+
 // SetPingers registers database and redis health check functions.
 func (h *APIHandler) SetPingers(dbPing func(ctx context.Context) error, redisPing func(ctx context.Context) error) {
 	h.dbPinger = dbPing
 	h.redisPinger = redisPing
+}
+
+func (h *APIHandler) SetBrokerPinger(ping func(ctx context.Context) error) {
+	h.brokerPinger = ping
+}
+
+// SetMode sets the running mode and worker ID for diagnostics.
+func (h *APIHandler) SetMode(mode, workerID string) {
+	h.mode = mode
+	h.workerID = workerID
 }
 
 // HealthCheck handles GET /health.
@@ -103,6 +140,10 @@ func (h *APIHandler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 // GetStatus handles GET /api/v1/status.
 func (h *APIHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.statusResponse(r))
+}
+
+func (h *APIHandler) statusResponse(r *http.Request) StatusResponse {
 	activeStreams := 0
 	if h.streamService != nil {
 		if count, err := h.streamService.CountStreams(r.Context()); err == nil {
@@ -133,8 +174,17 @@ func (h *APIHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	brokerStatus := "disabled"
+	if h.brokerPinger != nil {
+		if err := h.brokerPinger(r.Context()); err == nil {
+			brokerStatus = "connected"
+		} else {
+			brokerStatus = "disconnected"
+		}
+	}
+
 	uptime := time.Since(h.startTime).Truncate(time.Millisecond).String()
-	resp := StatusResponse{
+	return StatusResponse{
 		Service:       h.serviceName,
 		Version:       h.version,
 		Status:        "ok",
@@ -144,8 +194,92 @@ func (h *APIHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveViews:   activeViews,
 		Database:      dbStatus,
 		Redis:         redisStatus,
+		Broker:        brokerStatus,
+		Mode:          h.mode,
+		WorkerID:      h.workerID,
 	}
-	writeJSON(w, http.StatusOK, resp)
+}
+
+// GetObservability exposes backend-reported telemetry for the dashboard and monitoring pages.
+func (h *APIHandler) GetObservability(w http.ResponseWriter, r *http.Request) {
+	snapshot, err := metrics.Get().Snapshot()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to collect observability metrics", err.Error())
+		return
+	}
+
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+
+	response := ObservabilityResponse{
+		Status:      h.statusResponse(r),
+		Metrics:     snapshot,
+		MemoryBytes: memStats.Alloc,
+		Goroutines:  runtime.NumGoroutine(),
+		CPUSeconds:  metricValue(snapshot, "process_cpu_seconds_total"),
+		CollectedAt: time.Now().UTC(),
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// GetInsights derives actionable diagnostics from the current backend stream and view state.
+func (h *APIHandler) GetInsights(w http.ResponseWriter, r *http.Request) {
+	if h.streamService == nil || h.viewService == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"insights": []models.Insight{}, "generated_at": time.Now().UTC()})
+		return
+	}
+	streams, err := h.streamService.ListStreams(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to collect stream insights", err.Error())
+		return
+	}
+	views, err := h.viewService.ListViews(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to collect view insights", err.Error())
+		return
+	}
+	items := make([]models.Insight, 0)
+	add := func(id, category, severity, title, description, target, action, route string) {
+		items = append(items, models.Insight{ID: id, Category: category, Severity: severity, Title: title, Description: description, MetricTarget: target, SuggestedAction: action, ActionRoute: route})
+	}
+	if len(streams) > 0 && len(views) == 0 {
+		add("unprojected-streams", "anomaly", "high", "Streams have no materialized views", fmt.Sprintf("%d stream(s) are registered with no materialized views consuming them.", len(streams)), fmt.Sprintf("%d streams", len(streams)), "Create a materialized view", "/views")
+	}
+	unwindowed, globalViews := 0, 0
+	maxProcessed, minProcessed := int64(0), int64(-1)
+	for _, view := range views {
+		if view.Window == nil {
+			unwindowed++
+		}
+		if view.GroupBy == "" {
+			globalViews++
+		}
+		if view.EventsProcessed > maxProcessed {
+			maxProcessed = view.EventsProcessed
+		}
+		if minProcessed < 0 || view.EventsProcessed < minProcessed {
+			minProcessed = view.EventsProcessed
+		}
+	}
+	if unwindowed > 0 {
+		add("unwindowed-views", "optimization", "medium", "Views retain lifetime state", fmt.Sprintf("%d view(s) have no event-time window and can retain state as traffic grows.", unwindowed), fmt.Sprintf("%d lifetime views", unwindowed), "Review continuous SQL windows", "/continuous-sql")
+	}
+	if globalViews > 0 {
+		add("global-aggregates", "sql", "info", "Global aggregate views detected", fmt.Sprintf("%d view(s) have no group key. Verify that a single aggregate row is intended for each workload.", globalViews), fmt.Sprintf("%d global views", globalViews), "Review SQL definitions", "/sql-workbench")
+	}
+	if len(views) > 1 && maxProcessed > 0 && minProcessed >= 0 && maxProcessed > minProcessed*5 {
+		add("view-workload-skew", "anomaly", "medium", "View processing counts are uneven", fmt.Sprintf("The busiest view has processed %d events; the least busy has processed %d.", maxProcessed, minProcessed), fmt.Sprintf("%d / %d processed", maxProcessed, minProcessed), "Inspect view telemetry", "/monitoring")
+	}
+	for _, stream := range streams {
+		if len(stream.Fields) == 0 {
+			add("untyped-"+stream.ID, "optimization", "low", "Stream has no declared fields", fmt.Sprintf("Stream %q accepts dynamic JSON without required-field checks.", stream.Name), stream.Name, "Review stream fields", "/streams")
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"insights": items, "generated_at": time.Now().UTC()})
+}
+
+func metricValue(snapshot map[string]metrics.SnapshotValue, name string) float64 {
+	return snapshot[name].Value
 }
 
 // GetStreams handles GET /api/v1/streams.
@@ -171,6 +305,13 @@ func (h *APIHandler) GetStreams(w http.ResponseWriter, r *http.Request) {
 
 // CreateStream handles POST /api/v1/streams.
 func (h *APIHandler) CreateStream(w http.ResponseWriter, r *http.Request) {
+	if h.quotaChecker != nil {
+		if err := h.quotaChecker(r, "stream"); err != nil {
+			writeError(w, http.StatusForbidden, "plan quota exceeded", err.Error())
+			return
+		}
+	}
+
 	var req models.CreateStreamRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body", err.Error())
@@ -223,6 +364,20 @@ func (h *APIHandler) DeleteStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := h.streamService.GetStream(r.Context(), id); err != nil {
+		if errors.Is(err, repository.ErrStreamNotFound) {
+			writeError(w, http.StatusNotFound, "stream not found", "")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get stream", err.Error())
+		return
+	}
+	if h.viewService != nil {
+		if err := h.viewService.DeleteViewsForStream(r.Context(), id); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to delete stream views", err.Error())
+			return
+		}
+	}
 	if err := h.streamService.DeleteStream(r.Context(), id); err != nil {
 		if errors.Is(err, repository.ErrStreamNotFound) {
 			writeError(w, http.StatusNotFound, "stream not found", "")
@@ -253,6 +408,38 @@ func (h *APIHandler) IngestEvent(w http.ResponseWriter, r *http.Request) {
 	if idempotencyKey == "" {
 		idempotencyKey = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
 	}
+	var payloadKey string
+	bodyBytes, payloadKey = unwrapIngestPayload(bodyBytes)
+	if idempotencyKey == "" {
+		idempotencyKey = payloadKey
+	}
+	if h.platformService != nil {
+		stream, streamErr := h.streamService.GetStream(r.Context(), streamID)
+		if streamErr != nil {
+			if errors.Is(streamErr, repository.ErrStreamNotFound) {
+				writeError(w, http.StatusNotFound, "stream not found", "")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to load stream definition", streamErr.Error())
+			return
+		}
+		if schemaName := strings.TrimSpace(stream.Metadata["schema_name"]); schemaName != "" {
+			issues, validationErr := h.platformService.ValidatePayload(r.Context(), schemaName, bodyBytes)
+			if validationErr != nil {
+				writeError(w, http.StatusBadRequest, "stream schema validation failed", validationErr.Error())
+				return
+			}
+			if len(issues) > 0 {
+				message := strings.Join(issues, "; ")
+				if _, storeErr := h.platformService.AddDeadLetter(r.Context(), streamID, bodyBytes, "schema_validation", message); storeErr != nil {
+					writeError(w, http.StatusInternalServerError, "failed to record rejected event", storeErr.Error())
+					return
+				}
+				writeError(w, http.StatusUnprocessableEntity, "event does not match the stream schema", message)
+				return
+			}
+		}
+	}
 
 	event, err := h.streamService.IngestEventWithKey(r.Context(), streamID, bodyBytes, idempotencyKey)
 	if err != nil {
@@ -261,6 +448,18 @@ func (h *APIHandler) IngestEvent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ingest.ErrEmptyPayload) || errors.Is(err, ingest.ErrInvalidJSON) || errors.Is(err, ingest.ErrMissingField) {
+			if h.platformService != nil {
+				category := "validation"
+				if errors.Is(err, ingest.ErrInvalidJSON) {
+					category = "malformed_json"
+				} else if errors.Is(err, ingest.ErrMissingField) {
+					category = "schema_validation"
+				}
+				if _, storeErr := h.platformService.AddDeadLetter(r.Context(), streamID, bodyBytes, category, err.Error()); storeErr != nil {
+					writeError(w, http.StatusInternalServerError, "failed to record rejected event", storeErr.Error())
+					return
+				}
+			}
 			writeError(w, http.StatusBadRequest, err.Error(), "")
 			return
 		}
@@ -271,11 +470,46 @@ func (h *APIHandler) IngestEvent(w http.ResponseWriter, r *http.Request) {
 	resp := models.IngestEventResponse{
 		EventID:    event.ID,
 		StreamID:   event.StreamID,
+		EventTime:  event.EventTime,
 		IngestedAt: event.IngestedAt,
 		Status:     "accepted",
 	}
 
 	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func unwrapIngestPayload(body []byte) ([]byte, string) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return body, ""
+	}
+	payload, exists := envelope["payload"]
+	if !exists {
+		return body, ""
+	}
+	for key := range envelope {
+		if key != "payload" && key != "event_time" && key != "idempotency_key" {
+			return body, ""
+		}
+	}
+	var idempotencyKey string
+	if raw, ok := envelope["idempotency_key"]; ok {
+		_ = json.Unmarshal(raw, &idempotencyKey)
+	}
+	var eventTime json.RawMessage
+	if raw, ok := envelope["event_time"]; ok {
+		eventTime = raw
+	}
+	var payloadObject map[string]json.RawMessage
+	if eventTime != nil && json.Unmarshal(payload, &payloadObject) == nil && payloadObject != nil {
+		if _, exists := payloadObject["event_time"]; !exists {
+			payloadObject["event_time"] = eventTime
+		}
+		if encoded, err := json.Marshal(payloadObject); err == nil {
+			return encoded, idempotencyKey
+		}
+	}
+	return payload, idempotencyKey
 }
 
 // GetStreamEvents handles GET /api/v1/streams/{id}/events.
@@ -288,9 +522,12 @@ func (h *APIHandler) GetStreamEvents(w http.ResponseWriter, r *http.Request) {
 
 	limit := 100
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
-		if parsed, err := strconv.Atoi(limitStr); err == nil && parsed > 0 {
-			limit = parsed
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			writeError(w, http.StatusBadRequest, "invalid limit", "limit must be between 1 and 1000")
+			return
 		}
+		limit = parsed
 	}
 
 	events, err := h.streamService.GetStreamEvents(r.Context(), streamID, limit)
@@ -304,6 +541,26 @@ func (h *APIHandler) GetStreamEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, events)
+}
+
+// GetStreamEventStats handles GET /api/v1/streams/{id}/metrics.
+func (h *APIHandler) GetStreamEventStats(w http.ResponseWriter, r *http.Request) {
+	streamID := r.PathValue("id")
+	if streamID == "" {
+		writeError(w, http.StatusBadRequest, "stream id is required", "")
+		return
+	}
+
+	stats, err := h.streamService.GetStreamEventStats(r.Context(), streamID)
+	if err != nil {
+		if errors.Is(err, repository.ErrStreamNotFound) {
+			writeError(w, http.StatusNotFound, "stream not found", "")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get stream metrics", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 // GetViews handles GET /api/v1/views.
@@ -329,6 +586,13 @@ func (h *APIHandler) GetViews(w http.ResponseWriter, r *http.Request) {
 
 // CreateView handles POST /api/v1/views.
 func (h *APIHandler) CreateView(w http.ResponseWriter, r *http.Request) {
+	if h.quotaChecker != nil {
+		if err := h.quotaChecker(r, "view"); err != nil {
+			writeError(w, http.StatusForbidden, "plan quota exceeded", err.Error())
+			return
+		}
+	}
+
 	var req models.CreateViewRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body", err.Error())
@@ -368,7 +632,7 @@ func (h *APIHandler) GetViewByID(w http.ResponseWriter, r *http.Request) {
 
 	view, err := h.viewService.GetView(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, engine.ErrViewNotFound) {
+		if errors.Is(err, engine.ErrViewNotFound) || errors.Is(err, repository.ErrViewNotFound) {
 			writeError(w, http.StatusNotFound, "materialized view not found", "")
 			return
 		}
@@ -388,7 +652,7 @@ func (h *APIHandler) DeleteView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.viewService.DeleteView(r.Context(), id); err != nil {
-		if errors.Is(err, engine.ErrViewNotFound) {
+		if errors.Is(err, engine.ErrViewNotFound) || errors.Is(err, repository.ErrViewNotFound) {
 			writeError(w, http.StatusNotFound, "materialized view not found", "")
 			return
 		}
@@ -409,7 +673,7 @@ func (h *APIHandler) GetViewData(w http.ResponseWriter, r *http.Request) {
 
 	data, err := h.viewService.GetViewData(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, engine.ErrViewNotFound) {
+		if errors.Is(err, engine.ErrViewNotFound) || errors.Is(err, repository.ErrViewNotFound) {
 			writeError(w, http.StatusNotFound, "materialized view not found", "")
 			return
 		}
@@ -417,7 +681,105 @@ func (h *APIHandler) GetViewData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, data)
+	// Optional filtering by window_start, window_end, group_key, or limit
+	wStartFilter := r.URL.Query().Get("window_start")
+	wEndFilter := r.URL.Query().Get("window_end")
+	groupKeyFilter := r.URL.Query().Get("group_key")
+	limitStr := r.URL.Query().Get("limit")
+
+	filteredRows := data.Rows
+	if wStartFilter != "" || wEndFilter != "" || groupKeyFilter != "" {
+		filtered := make([]map[string]any, 0, len(filteredRows))
+		for _, row := range filteredRows {
+			if wStartFilter != "" {
+				ws, ok := row["window_start"].(string)
+				if !ok || ws != wStartFilter {
+					continue
+				}
+			}
+			if wEndFilter != "" {
+				we, ok := row["window_end"].(string)
+				if !ok || we != wEndFilter {
+					continue
+				}
+			}
+			if groupKeyFilter != "" {
+				matched := false
+				for _, v := range row {
+					if fmt.Sprintf("%v", v) == groupKeyFilter {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			filtered = append(filtered, row)
+		}
+		filteredRows = filtered
+	}
+
+	if limitStr != "" {
+		if limit, err := strconv.Atoi(limitStr); err == nil && limit > 0 && limit < len(filteredRows) {
+			filteredRows = filteredRows[:limit]
+		}
+	}
+
+	resp := models.ViewDataResponse{
+		ViewID:    data.ViewID,
+		ViewName:  data.ViewName,
+		UpdatedAt: data.UpdatedAt,
+		TotalRows: len(filteredRows),
+		Rows:      filteredRows,
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// GetStreamWatermark handles GET /api/v1/streams/{id}/watermark.
+func (h *APIHandler) GetStreamWatermark(w http.ResponseWriter, r *http.Request) {
+	streamID := r.PathValue("id")
+	if streamID == "" {
+		writeError(w, http.StatusBadRequest, "stream id is required", "")
+		return
+	}
+	if _, err := h.streamService.GetStream(r.Context(), streamID); err != nil {
+		if errors.Is(err, repository.ErrStreamNotFound) {
+			writeError(w, http.StatusNotFound, "stream not found", "")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get stream", err.Error())
+		return
+	}
+
+	if h.viewService == nil || h.viewService.Engine() == nil || h.viewService.Engine().WatermarkManager() == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"stream_id": streamID,
+			"watermark": nil,
+		})
+		return
+	}
+
+	wmMgr := h.viewService.Engine().WatermarkManager()
+	wm := wmMgr.GetWatermark(streamID)
+	allWM := wmMgr.GetAllWatermarks()
+	sw, exists := allWM[streamID]
+
+	resp := map[string]any{
+		"stream_id": streamID,
+		"watermark": nil,
+	}
+	if exists {
+		resp["watermark"] = sw.Watermark.Format(time.RFC3339Nano)
+		resp["max_event_time"] = sw.MaxEventTime.Format(time.RFC3339Nano)
+		resp["watermark_seconds"] = sw.Watermark.Unix()
+	} else if !wm.IsZero() {
+		resp["watermark"] = wm.Format(time.RFC3339Nano)
+		resp["watermark_seconds"] = wm.Unix()
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, data any) {
@@ -454,9 +816,15 @@ func (h *APIHandler) ExecuteQuery(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	res, err := h.sqlCompiler.CompileAndExecute(r.Context(), req.SQL)
 	duration := time.Since(start)
+	if res != nil {
+		res.ExecutionDurationMS = float64(duration.Microseconds()) / 1000
+	}
 	metrics.Get().SQLQueryDuration.Observe(duration.Seconds())
 
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			metrics.Get().IncQueryTimeout()
+		}
 		metrics.Get().SQLQueriesTotal.WithLabelValues("QUERY", "error").Inc()
 		writeError(w, http.StatusBadRequest, "query execution error", err.Error())
 		return

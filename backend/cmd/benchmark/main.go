@@ -17,14 +17,16 @@ import (
 )
 
 type Config struct {
-	Profile       string
-	BaseURL       string
-	NumWorkers    int
-	TotalEvents   int
-	Cardinality   int
-	TargetRate    int // events/sec per worker (0 = unthrottled)
-	WarmupEvents  int
-	StreamPrefix  string
+	Profile        string
+	BaseURL        string
+	NumWorkers     int
+	TotalEvents    int
+	Cardinality    int
+	TargetRate     int // events/sec per worker (0 = unthrottled)
+	WarmupEvents   int
+	StreamPrefix   string
+	TargetMode     string
+	ClusterWorkers int
 }
 
 type AggCheck struct {
@@ -41,13 +43,17 @@ func main() {
 	events := flag.Int("events", 0, "Total number of events to ingest (overrides profile)")
 	cardinality := flag.Int("cardinality", 0, "Group-by key cardinality (overrides profile)")
 	rate := flag.Int("rate", 0, "Target events/sec per worker, 0 for maximum throughput")
+	mode := flag.String("mode", "combined", "Cluster execution mode (combined, api, worker)")
+	clusterWorkers := flag.Int("cluster-workers", 1, "Number of backend cluster consumer workers running in cluster")
 	flag.Parse()
 
 	cfg := Config{
-		Profile:      *profile,
-		BaseURL:      *baseURL,
-		StreamPrefix: "bench_",
-		TargetRate:   *rate,
+		Profile:        *profile,
+		BaseURL:        *baseURL,
+		StreamPrefix:   "bench_",
+		TargetRate:     *rate,
+		TargetMode:     *mode,
+		ClusterWorkers: *clusterWorkers,
 	}
 
 	switch *profile {
@@ -89,8 +95,10 @@ func main() {
 func runBenchmark(cfg Config) {
 	fmt.Printf("\n======================================================================\n")
 	fmt.Printf(" STREAMVIEW LOAD BENCHMARK — PROFILE: %s\n", stringsToUpper(cfg.Profile))
-	fmt.Printf(" Target: %s | Workers: %d | Events: %d | Cardinality: %d\n",
-		cfg.BaseURL, cfg.NumWorkers, cfg.TotalEvents, cfg.Cardinality)
+	fmt.Printf(" Target URL: %s | Mode: %s | Cluster Workers: %d\n",
+		cfg.BaseURL, cfg.TargetMode, cfg.ClusterWorkers)
+	fmt.Printf(" Producer Concurrency: %d | Events: %d | Cardinality: %d\n",
+		cfg.NumWorkers, cfg.TotalEvents, cfg.Cardinality)
 	fmt.Printf("======================================================================\n\n")
 
 	client := &http.Client{
@@ -103,6 +111,9 @@ func runBenchmark(cfg Config) {
 	}
 
 	ctx := context.Background()
+
+	// 0. Probe Target Status & Cluster Mode
+	probeStatus(client, cfg.BaseURL)
 
 	// 1. Setup Benchmark Stream
 	streamID, err := createStream(ctx, client, cfg.BaseURL, fmt.Sprintf("stream_%s_%d", cfg.Profile, time.Now().Unix()))
@@ -325,6 +336,8 @@ func runBenchmark(cfg Config) {
 	fmt.Printf(" RESULTS SUMMARY — %s\n", stringsToUpper(cfg.Profile))
 	fmt.Printf("----------------------------------------------------------------------\n")
 	fmt.Printf(" Status                     : %s\n", statusStr)
+	fmt.Printf(" Target Cluster Mode        : %s\n", cfg.TargetMode)
+	fmt.Printf(" Cluster Processing Workers : %d\n", cfg.ClusterWorkers)
 	fmt.Printf(" Submitted Events           : %d\n", cfg.TotalEvents)
 	fmt.Printf(" Accepted Events            : %d\n", acceptedCount)
 	fmt.Printf(" Failed Events              : %d\n", failedCount)
@@ -447,4 +460,34 @@ func stringsToUpper(s string) string {
 		}
 	}
 	return string(b)
+}
+
+func probeStatus(client *http.Client, baseURL string) {
+	resp, err := client.Get(fmt.Sprintf("%s/api/v1/status", baseURL))
+	if err != nil {
+		fmt.Printf("[PROBE] Status endpoint offline or unreachable at %s (%v)\n\n", baseURL, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	var st struct {
+		Service  string `json:"service"`
+		Version  string `json:"version"`
+		Mode     string `json:"mode"`
+		WorkerID string `json:"worker_id"`
+		Database string `json:"database"`
+		Uptime   string `json:"uptime"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err == nil {
+		modeStr := st.Mode
+		if modeStr == "" {
+			modeStr = "combined"
+		}
+		workerStr := st.WorkerID
+		if workerStr == "" {
+			workerStr = "standalone"
+		}
+		fmt.Printf("[PROBE] Target node verified: Service=%s v%s | Mode=%s | WorkerID=%s | DB=%s | Uptime=%s\n\n",
+			st.Service, st.Version, modeStr, workerStr, st.Database, st.Uptime)
+	}
 }

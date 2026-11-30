@@ -113,7 +113,7 @@ func TestTransactionalDeduplicationAndNoDoubleCounting(t *testing.T) {
 		{
 			ViewID:          viewID,
 			EventsProcessed: eventsProc,
-			States:          []models.PersistedRowState{row},
+			States:          row,
 		},
 	}
 
@@ -148,7 +148,7 @@ func TestTransactionalDeduplicationAndNoDoubleCounting(t *testing.T) {
 		{
 			ViewID:          viewID,
 			EventsProcessed: eventsProc2,
-			States:          []models.PersistedRowState{row2},
+			States:          row2,
 		},
 	}
 

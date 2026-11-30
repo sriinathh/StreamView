@@ -16,6 +16,7 @@ import (
 	"github.com/sriinathh/streamview/internal/metrics"
 	"github.com/sriinathh/streamview/internal/models"
 	"github.com/sriinathh/streamview/internal/repository"
+	"github.com/sriinathh/streamview/internal/tenant"
 )
 
 var (
@@ -23,12 +24,13 @@ var (
 )
 
 type StreamService struct {
-	repo     repository.StreamRepository
-	ingest   *ingest.IngestionService
-	engine   *engine.Engine
-	viewRepo repository.ViewRepository
-	cache    *cache.RedisClient
-	producer *broker.Producer
+	repo      repository.StreamRepository
+	ingest    *ingest.IngestionService
+	engine    *engine.Engine
+	viewRepo  repository.ViewRepository
+	eventRepo repository.EventRepository
+	cache     *cache.RedisClient
+	producer  *broker.Producer
 }
 
 // NewStreamService initializes a StreamService.
@@ -48,6 +50,10 @@ func (s *StreamService) SetBrokerProducer(producer *broker.Producer) {
 // SetViewRepo attaches a ViewRepository to persist aggregate states on event ingestion.
 func (s *StreamService) SetViewRepo(viewRepo repository.ViewRepository) {
 	s.viewRepo = viewRepo
+}
+
+func (s *StreamService) SetEventRepository(eventRepo repository.EventRepository) {
+	s.eventRepo = eventRepo
 }
 
 // SetCache attaches a Redis cache client for read-through caching and invalidation.
@@ -88,7 +94,8 @@ func (s *StreamService) CreateStream(ctx context.Context, req models.CreateStrea
 }
 
 func (s *StreamService) ListStreams(ctx context.Context) ([]*models.Stream, error) {
-	if s.cache != nil {
+	workspaceID := tenant.WorkspaceID(ctx)
+	if workspaceID == "" && s.cache != nil {
 		var cached []*models.Stream
 		if s.cache.Get(ctx, cache.KeyStreamsList, &cached) {
 			return cached, nil
@@ -100,7 +107,7 @@ func (s *StreamService) ListStreams(ctx context.Context) ([]*models.Stream, erro
 		return nil, err
 	}
 
-	if s.cache != nil && len(streams) > 0 {
+	if workspaceID == "" && s.cache != nil && len(streams) > 0 {
 		s.cache.Set(ctx, cache.KeyStreamsList, streams, cache.TTLStreamsList)
 	}
 
@@ -109,7 +116,8 @@ func (s *StreamService) ListStreams(ctx context.Context) ([]*models.Stream, erro
 
 func (s *StreamService) GetStream(ctx context.Context, id string) (*models.Stream, error) {
 	itemKey := cache.KeyStreamItem(id)
-	if s.cache != nil {
+	workspaceID := tenant.WorkspaceID(ctx)
+	if workspaceID == "" && s.cache != nil {
 		var cached models.Stream
 		if s.cache.Get(ctx, itemKey, &cached) {
 			return &cached, nil
@@ -121,7 +129,7 @@ func (s *StreamService) GetStream(ctx context.Context, id string) (*models.Strea
 		return nil, err
 	}
 
-	if s.cache != nil {
+	if workspaceID == "" && s.cache != nil {
 		s.cache.Set(ctx, itemKey, stream, cache.TTLStreamItem)
 	}
 
@@ -129,6 +137,14 @@ func (s *StreamService) GetStream(ctx context.Context, id string) (*models.Strea
 }
 
 func (s *StreamService) DeleteStream(ctx context.Context, id string) error {
+	if _, err := s.repo.GetByID(ctx, id); err != nil {
+		return err
+	}
+	if s.eventRepo != nil {
+		if err := s.eventRepo.DeleteByStream(ctx, id); err != nil {
+			return fmt.Errorf("delete stream event history: %w", err)
+		}
+	}
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err
 	}
@@ -162,6 +178,9 @@ func (s *StreamService) IngestEventWithKey(ctx context.Context, streamID string,
 		if err := s.producer.Publish(ctx, event); err != nil {
 			return nil, fmt.Errorf("durable broker ingestion failed: %w", err)
 		}
+		if err := s.persistEvent(ctx, event); err != nil {
+			return nil, err
+		}
 		metrics.Get().EventsAccepted.Inc()
 		return event, nil
 	}
@@ -193,6 +212,9 @@ func (s *StreamService) IngestEventWithKey(ctx context.Context, streamID string,
 						"event_id":  event.ID,
 					})
 				}
+				if err := s.persistEvent(ctx, event); err != nil {
+					return nil, err
+				}
 				return event, nil
 			}
 			rollbackInMem()
@@ -202,6 +224,10 @@ func (s *StreamService) IngestEventWithKey(ctx context.Context, streamID string,
 	// In-memory fallback (e.g. unit tests without repository)
 	if s.engine != nil {
 		s.engine.ProcessEvent(event)
+	}
+
+	if err := s.persistEvent(ctx, event); err != nil {
+		return nil, err
 	}
 
 	if s.cache != nil {
@@ -215,7 +241,49 @@ func (s *StreamService) IngestEventWithKey(ctx context.Context, streamID string,
 }
 
 func (s *StreamService) GetStreamEvents(ctx context.Context, streamID string, limit int) ([]*models.Event, error) {
+	if s.eventRepo != nil {
+		if _, err := s.repo.GetByID(ctx, streamID); err != nil {
+			return nil, repository.ErrStreamNotFound
+		}
+		return s.eventRepo.List(ctx, streamID, limit)
+	}
 	return s.ingest.GetEvents(ctx, streamID, limit)
+}
+
+func (s *StreamService) GetStreamEventStats(ctx context.Context, streamID string) (*models.StreamEventStats, error) {
+	if _, err := s.repo.GetByID(ctx, streamID); err != nil {
+		return nil, err
+	}
+	if s.eventRepo != nil {
+		return s.eventRepo.GetStats(ctx, streamID)
+	}
+
+	events, err := s.ingest.GetEvents(ctx, streamID, 0)
+	if err != nil {
+		return nil, err
+	}
+	stats := &models.StreamEventStats{StreamID: streamID, EventCount: int64(len(events))}
+	cutoff := time.Now().UTC().Add(-time.Minute)
+	for _, event := range events {
+		if event.IngestedAt.After(cutoff) {
+			stats.EventsLastMinute++
+		}
+		if stats.LastEventAt == nil || event.IngestedAt.After(*stats.LastEventAt) {
+			lastEventAt := event.IngestedAt
+			stats.LastEventAt = &lastEventAt
+		}
+	}
+	return stats, nil
+}
+
+func (s *StreamService) persistEvent(ctx context.Context, event *models.Event) error {
+	if s.eventRepo == nil {
+		return nil
+	}
+	if err := s.eventRepo.Save(ctx, event); err != nil {
+		return fmt.Errorf("persist accepted stream event: %w", err)
+	}
+	return nil
 }
 
 func generateStreamID(prefix string) string {

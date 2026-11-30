@@ -2,6 +2,7 @@ package sqlparser
 
 import (
 	"testing"
+	"time"
 )
 
 func TestParseCreateMaterializedView(t *testing.T) {
@@ -91,3 +92,80 @@ func TestParseSelectStatement(t *testing.T) {
 		t.Errorf("Expected limit 10, got %d", stmt.Limit)
 	}
 }
+
+func TestParseWindowedMaterializedView(t *testing.T) {
+	// 1. Tumbling window query
+	sqlTumbling := `
+		CREATE MATERIALIZED VIEW hourly_sales AS 
+		SELECT region, COUNT(*) AS order_count, SUM(amount) AS total_amount 
+		FROM orders 
+		GROUP BY region 
+		TUMBLING WINDOW 1 MINUTE;
+	`
+
+	query, err := ParseSQL(sqlTumbling)
+	if err != nil {
+		t.Fatalf("Failed to parse tumbling window SQL: %v", err)
+	}
+
+	if query.Type != StatementTypeCreateView {
+		t.Fatalf("Expected CREATE_MATERIALIZED_VIEW, got %v", query.Type)
+	}
+
+	stmt := query.CreateView
+	if stmt.Window == nil {
+		t.Fatalf("Expected window definition to be parsed, got nil")
+	}
+	if stmt.Window.Type != "tumbling" {
+		t.Errorf("Expected window type 'tumbling', got '%s'", stmt.Window.Type)
+	}
+	if stmt.Window.Duration != time.Minute {
+		t.Errorf("Expected duration 1m, got %v", stmt.Window.Duration)
+	}
+
+	req := stmt.ToCreateViewRequest("orders")
+	if req.Window == nil || req.Window.Type != "tumbling" || req.Window.Duration != time.Minute {
+		t.Errorf("ToCreateViewRequest did not map Window correctly: %+v", req.Window)
+	}
+
+	// 2. Sliding window query
+	sqlSliding := `
+		CREATE MATERIALIZED VIEW rolling_sales AS 
+		SELECT region, AVG(amount) AS avg_amount 
+		FROM orders 
+		GROUP BY region 
+		SLIDING WINDOW 5 MINUTES SLIDE 1 MINUTE;
+	`
+
+	querySlide, err := ParseSQL(sqlSliding)
+	if err != nil {
+		t.Fatalf("Failed to parse sliding window SQL: %v", err)
+	}
+	stmtSlide := querySlide.CreateView
+	if stmtSlide.Window == nil {
+		t.Fatalf("Expected window definition for sliding, got nil")
+	}
+	if stmtSlide.Window.Type != "sliding" {
+		t.Errorf("Expected sliding window type, got '%s'", stmtSlide.Window.Type)
+	}
+	if stmtSlide.Window.Duration != 5*time.Minute {
+		t.Errorf("Expected duration 5m, got %v", stmtSlide.Window.Duration)
+	}
+	if stmtSlide.Window.Slide != time.Minute {
+		t.Errorf("Expected slide 1m, got %v", stmtSlide.Window.Slide)
+	}
+
+	// 3. Error case: sliding window without slide interval
+	sqlInvalid := `
+		CREATE MATERIALIZED VIEW bad_window AS 
+		SELECT region, COUNT(*) AS c 
+		FROM orders 
+		GROUP BY region 
+		SLIDING WINDOW 5 MINUTES;
+	`
+	_, errInvalid := ParseSQL(sqlInvalid)
+	if errInvalid == nil {
+		t.Errorf("Expected error when SLIDING WINDOW lacks SLIDE keyword, got nil")
+	}
+}
+
